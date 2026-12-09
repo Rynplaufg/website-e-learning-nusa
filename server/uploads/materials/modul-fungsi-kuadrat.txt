@@ -1,0 +1,19 @@
+SMA NUSA MERAH PUTIH - MODUL MATEMATIKA WAJIB KELAS X
+Bab 1: Fungsi Kuadrat
+
+1. Bentuk Umum
+   f(x) = ax^2 + bx + c, dengan a != 0.
+
+2. Sumbu Simetri dan Titik Puncak
+   x_p = -b / (2a)
+   y_p = f(x_p) = -D / (4a), dengan diskriminan D = b^2 - 4ac.
+
+3. Sifat Grafik Berdasarkan Nilai a dan D
+   - Jika a > 0, parabola terbuka ke atas (memiliki nilai minimum).
+   - Jika a < 0, parabola terbuka ke bawah (memiliki nilai maksimum).
+   - Jika D > 0, memotong sumbu X di dua titik berbeda.
+   - Jika D = 0, menyinggung sumbu X di satu titik.
+   - Jika D < 0, tidak memotong sumbu X.
+
+Latihan Singkat:
+Tentukan titik puncak dari f(x) = x^2 - 6x + 8 dan gambarkan sketsanya.

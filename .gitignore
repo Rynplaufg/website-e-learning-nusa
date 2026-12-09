@@ -1,0 +1,14 @@
+node_modules/
+dist/
+server/data/*.sqlite
+server/data/*.sqlite-*
+server/uploads/materials/*
+!server/uploads/materials/modul-fungsi-kuadrat.txt
+!server/uploads/materials/salindia-teks-eksposisi.html
+server/uploads/submissions/*
+server/uploads/assignments/*
+!server/uploads/submissions/.gitkeep
+!server/uploads/assignments/.gitkeep
+.env
+.DS_Store
+Thumbs.db
