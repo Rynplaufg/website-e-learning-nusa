@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { apiRequest } from '../api.js';
+import { apiRequest, downloadAuthorizedFile, fetchAuthorizedBlob } from '../api.js';
 import { Modal, StatePanel, formatDateTime } from '../components/UiPrimitives.jsx';
 
 const CATEGORY_LABELS = {
@@ -46,6 +46,7 @@ export default function MaterialsView({ user, fixedSubjectId = null }) {
 
   const [previewItem, setPreviewItem] = useState(null);
   const [previewText, setPreviewText] = useState('');
+  const [previewBlobUrl, setPreviewBlobUrl] = useState('');
 
   const canUpload = user.role === 'guru' || user.role === 'admin';
 
@@ -125,17 +126,36 @@ export default function MaterialsView({ user, fixedSubjectId = null }) {
     }
   }
 
-  async function openPreview(item) {
-    setPreviewItem(item);
+  function closePreview() {
+    if (previewBlobUrl) {
+      URL.revokeObjectURL(previewBlobUrl);
+      setPreviewBlobUrl('');
+    }
+    setPreviewItem(null);
     setPreviewText('');
-    if (item.file_path && (item.file_mime?.startsWith('text/plain') || item.file_name?.endsWith('.txt'))) {
-      try {
-        const res = await fetch(item.file_path);
-        const txt = await res.text();
-        setPreviewText(txt);
-      } catch {
-        setPreviewText('Pratinjau teks tidak dapat dimuat. Gunakan tombol unduh di bawah.');
+  }
+
+  async function openPreview(item) {
+    closePreview();
+    setPreviewItem(item);
+    if (!item.file_path) return;
+    try {
+      const blob = await fetchAuthorizedBlob(item.file_path);
+      if (item.file_mime?.startsWith('text/plain') || item.file_name?.endsWith('.txt') || item.file_name?.endsWith('.md')) {
+        setPreviewText(await blob.text());
+      } else {
+        setPreviewBlobUrl(URL.createObjectURL(blob));
       }
+    } catch (err) {
+      setPreviewText(err.message || 'Pratinjau berkas tidak dapat dimuat. Gunakan tombol unduh di bawah.');
+    }
+  }
+
+  async function handleDownload(item) {
+    try {
+      await downloadAuthorizedFile(item.file_path, item.file_name || 'materi');
+    } catch (err) {
+      setError(err.message);
     }
   }
 
@@ -263,9 +283,13 @@ export default function MaterialsView({ user, fixedSubjectId = null }) {
                     Buka Materi
                   </button>
                   {item.file_path && (
-                    <a className="btn btn-secondary btn-sm" href={item.file_path} download={item.file_name}>
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      onClick={() => handleDownload(item)}
+                    >
                       Unduh
-                    </a>
+                    </button>
                   )}
                   {user.role === 'siswa' && (
                     <button
@@ -407,19 +431,19 @@ export default function MaterialsView({ user, fixedSubjectId = null }) {
             ? `${CATEGORY_LABELS[previewItem.category]} | ${previewItem.subject_name} (${previewItem.class_name})`
             : ''
         }
-        onClose={() => setPreviewItem(null)}
+        onClose={closePreview}
       >
         {previewItem && (
           <div className="stack-md">
             {previewItem.description && <p className="muted">{previewItem.description}</p>}
 
-            {previewItem.category === 'video' && previewItem.file_path && (
+            {previewItem.category === 'video' && previewBlobUrl && (
               <video
                 className="media-frame"
                 width="800"
                 height="450"
                 controls
-                src={previewItem.file_path}
+                src={previewBlobUrl}
               >
                 Peramban Anda tidak mendukung pemutaran video langsung.
               </video>
@@ -441,15 +465,15 @@ export default function MaterialsView({ user, fixedSubjectId = null }) {
               <pre className="pre-box">{previewText}</pre>
             )}
 
-            {previewItem.file_path &&
+            {previewBlobUrl &&
               !previewText &&
               previewItem.category !== 'video' &&
-              (previewItem.file_mime?.includes('pdf') || previewItem.file_mime?.includes('html')) && (
+              previewItem.file_mime?.includes('pdf') && (
                 <iframe
                   className="doc-frame"
                   width="800"
                   height="600"
-                  src={previewItem.file_path}
+                  src={previewBlobUrl}
                   title={previewItem.title}
                 />
               )}
@@ -466,13 +490,13 @@ export default function MaterialsView({ user, fixedSubjectId = null }) {
                 </a>
               )}
               {previewItem.file_path && (
-                <a
+                <button
+                  type="button"
                   className="btn btn-primary"
-                  href={previewItem.file_path}
-                  download={previewItem.file_name}
+                  onClick={() => handleDownload(previewItem)}
                 >
                   Unduh Berkas ({previewItem.file_name})
-                </a>
+                </button>
               )}
             </div>
           </div>

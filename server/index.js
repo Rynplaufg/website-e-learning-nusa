@@ -24,9 +24,42 @@ initDatabase();
 const app = express();
 const PORT = Number(process.env.PORT || 3001);
 
-app.use(cors());
+const ALLOWED_CORS = process.env.CORS_ORIGIN ? process.env.CORS_ORIGIN.split(',') : true;
+app.use(cors({ origin: ALLOWED_CORS }));
 app.use(express.json({ limit: '5mb' }));
-app.use('/uploads', express.static(UPLOADS_DIR));
+
+// Allowed academic extensions; HTML/SVG/JS/executables are explicitly blocked (BB-42).
+const ALLOWED_UPLOAD_EXTS = new Set([
+  '.pdf',
+  '.txt',
+  '.md',
+  '.doc',
+  '.docx',
+  '.ppt',
+  '.pptx',
+  '.xls',
+  '.xlsx',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.mp4',
+  '.webm',
+  '.zip',
+]);
+const BLOCKED_UPLOAD_MIMES = new Set([
+  'text/html',
+  'application/xhtml+xml',
+  'image/svg+xml',
+  'text/javascript',
+  'application/javascript',
+]);
+
+const UPLOAD_FOLDER_MAP = {
+  materials: MATERIALS_DIR,
+  submissions: SUBMISSIONS_DIR,
+  assignments: ASSIGNMENTS_DIR,
+};
 
 function createUploader(destDir) {
   const storage = multer.diskStorage({
@@ -39,12 +72,75 @@ function createUploader(destDir) {
   return multer({
     storage,
     limits: { fileSize: 50 * 1024 * 1024 },
+    fileFilter: (_req, file, cb) => {
+      const ext = path.extname(file.originalname || '').toLowerCase();
+      const mime = String(file.mimetype || '').toLowerCase();
+      if (!ALLOWED_UPLOAD_EXTS.has(ext) || BLOCKED_UPLOAD_MIMES.has(mime)) {
+        const err = new Error('Jenis berkas tidak diizinkan demi keamanan.');
+        err.status = 400;
+        return cb(err);
+      }
+      cb(null, true);
+    },
   });
 }
 
 const uploadMaterial = createUploader(MATERIALS_DIR);
 const uploadSubmission = createUploader(SUBMISSIONS_DIR);
 const uploadAssignment = createUploader(ASSIGNMENTS_DIR);
+
+function unlinkUploadSafe(filePath) {
+  if (!filePath || typeof filePath !== 'string' || !filePath.startsWith('/uploads/')) return;
+  const rel = filePath.replace(/^\/uploads\//, '');
+  const full = path.resolve(UPLOADS_DIR, rel);
+  if (!full.startsWith(path.resolve(UPLOADS_DIR))) return;
+  try {
+    if (fs.existsSync(full)) fs.unlinkSync(full);
+  } catch {
+    // Ignore cleanup errors if the file was already removed.
+  }
+}
+
+// Validation helpers (BB-09, BB-11, BB-18, BB-28, BB-32, BB-38, BB-45)
+const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+
+function isNonEmptyString(val) {
+  return typeof val === 'string' && val.trim().length > 0;
+}
+
+function isValidEmail(val) {
+  return typeof val === 'string' && EMAIL_RE.test(val.trim());
+}
+
+function isValidHttpUrl(val) {
+  if (typeof val !== 'string' || !val.trim()) return false;
+  try {
+    const parsed = new URL(val.trim());
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+function isValidDateString(val) {
+  if (typeof val !== 'string' || !val.trim()) return false;
+  return !Number.isNaN(new Date(val).getTime());
+}
+
+function parseStrictNumber(val) {
+  if (val === '' || val === null || val === undefined || typeof val === 'boolean') return null;
+  if (typeof val === 'string' && val.trim() === '') return null;
+  const n = Number(val);
+  return Number.isFinite(n) ? n : null;
+}
+
+function parseOptionalPositiveInt(val) {
+  if (val === undefined) return { provided: false, value: undefined };
+  if (val === null || val === '') return { provided: true, value: null };
+  const n = parseStrictNumber(val);
+  if (n === null || !Number.isInteger(n) || n <= 0) return { provided: true, invalid: true };
+  return { provided: true, value: n };
+}
 
 function parseJsonSafe(str, fallback) {
   try {
@@ -54,6 +150,40 @@ function parseJsonSafe(str, fallback) {
   }
 }
 
+// In-memory sliding-window login rate limiter (BB-51)
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const MAX_FAILED_PER_ACCOUNT = 5;
+const MAX_FAILED_PER_IP = 15;
+const failedLoginBuckets = new Map();
+
+function pruneBucket(key, now) {
+  const list = (failedLoginBuckets.get(key) || []).filter((ts) => now - ts < LOGIN_WINDOW_MS);
+  if (list.length === 0) failedLoginBuckets.delete(key);
+  else failedLoginBuckets.set(key, list);
+  return list;
+}
+
+function isLoginRateLimited(ip, email) {
+  const now = Date.now();
+  const accList = pruneBucket(`acc:${ip}:${email}`, now);
+  const ipList = pruneBucket(`ip:${ip}`, now);
+  return accList.length >= MAX_FAILED_PER_ACCOUNT || ipList.length >= MAX_FAILED_PER_IP;
+}
+
+function recordFailedLogin(ip, email) {
+  const now = Date.now();
+  for (const key of [`acc:${ip}:${email}`, `ip:${ip}`]) {
+    const list = pruneBucket(key, now);
+    list.push(now);
+    failedLoginBuckets.set(key, list);
+  }
+}
+
+function clearFailedLogin(ip, email) {
+  failedLoginBuckets.delete(`acc:${ip}:${email}`);
+}
+
+// Resource ownership helpers (BB-29, BB-39, BB-40, BB-41)
 function getAccessibleSubjectIds(user) {
   if (user.role === 'admin') {
     return db.prepare('SELECT id FROM subjects').all().map((r) => r.id);
@@ -71,11 +201,79 @@ function getAccessibleSubjectIds(user) {
     .map((r) => r.id);
 }
 
+function canAccessSubject(user, subjectId) {
+  if (user.role === 'admin') return true;
+  const sub = db.prepare('SELECT class_id, teacher_id FROM subjects WHERE id = ?').get(subjectId);
+  if (!sub) return false;
+  if (user.role === 'guru') return sub.teacher_id === user.id;
+  return Boolean(user.class_id) && sub.class_id === user.class_id;
+}
+
+function canManageSubject(user, subjectId) {
+  if (user.role === 'admin') return true;
+  if (user.role !== 'guru') return false;
+  const sub = db.prepare('SELECT teacher_id FROM subjects WHERE id = ?').get(subjectId);
+  return Boolean(sub) && sub.teacher_id === user.id;
+}
+
+// Authenticated file downloads with ownership verification (BB-43)
+app.get('/uploads/:folder/:filename', requireAuth, (req, res) => {
+  const { folder, filename } = req.params;
+  const baseDir = UPLOAD_FOLDER_MAP[folder];
+  if (!baseDir || !filename || filename.includes('..') || filename.includes('/') || filename.includes('\\')) {
+    return res.status(404).json({ error: 'Berkas tidak ditemukan.' });
+  }
+
+  const ext = path.extname(filename).toLowerCase();
+  if (!ALLOWED_UPLOAD_EXTS.has(ext)) {
+    return res.status(403).json({ error: 'Berkas tidak diizinkan untuk diakses.' });
+  }
+
+  const fileUrlPath = `/uploads/${folder}/${filename}`;
+  if (folder === 'submissions') {
+    const sub = db
+      .prepare(
+        `SELECT sub.student_id, a.subject_id
+         FROM submissions sub JOIN assignments a ON a.id = sub.assignment_id
+         WHERE sub.file_path = ?`
+      )
+      .get(fileUrlPath);
+    if (!sub) return res.status(404).json({ error: 'Berkas pengumpulan tidak ditemukan.' });
+    const allowed =
+      req.user.role === 'admin' ||
+      (req.user.role === 'siswa' && sub.student_id === req.user.id) ||
+      canManageSubject(req.user, sub.subject_id);
+    if (!allowed) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses berkas ini.' });
+    }
+  } else if (folder === 'materials') {
+    const mat = db.prepare('SELECT subject_id FROM materials WHERE file_path = ?').get(fileUrlPath);
+    if (!mat) return res.status(404).json({ error: 'Berkas materi tidak ditemukan.' });
+    if (!canAccessSubject(req.user, mat.subject_id)) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses materi ini.' });
+    }
+  } else if (folder === 'assignments') {
+    const task = db.prepare('SELECT subject_id FROM assignments WHERE attachment_path = ?').get(fileUrlPath);
+    if (!task) return res.status(404).json({ error: 'Lampiran tugas tidak ditemukan.' });
+    if (!canAccessSubject(req.user, task.subject_id)) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses lampiran ini.' });
+    }
+  }
+
+  const fullPath = path.resolve(baseDir, filename);
+  if (!fullPath.startsWith(path.resolve(baseDir)) || !fs.existsSync(fullPath)) {
+    return res.status(404).json({ error: 'Berkas tidak ditemukan di penyimpanan.' });
+  }
+
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `inline; filename="${path.basename(filename)}"`);
+  return res.sendFile(fullPath);
+});
+
 app.get('/api/health', (_req, res) => {
   res.json({ status: 'ok', school: 'SMA Nusa Merah Putih' });
 });
 
-// Public class list so students can pick their class during registration.
 app.get('/api/public/classes', (_req, res) => {
   const rows = db
     .prepare('SELECT id, name, grade_level, academic_year FROM classes ORDER BY grade_level, name')
@@ -85,24 +283,38 @@ app.get('/api/public/classes', (_req, res) => {
 
 app.post('/api/auth/register', (req, res) => {
   const { name, email, password, role, identity_number, class_id } = req.body || {};
-  if (!name?.trim() || !email?.trim() || !password) {
-    return res.status(400).json({ error: 'Nama lengkap, email, dan kata sandi wajib diisi.' });
+  if (!isNonEmptyString(name) || !isNonEmptyString(email) || typeof password !== 'string' || !password) {
+    return res.status(400).json({ error: 'Nama lengkap, email, dan kata sandi wajib diisi dengan teks yang valid.' });
+  }
+  if (identity_number !== undefined && identity_number !== null && typeof identity_number !== 'string') {
+    return res.status(400).json({ error: 'Nomor induk harus berupa teks.' });
+  }
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ error: 'Format alamat email tidak valid.' });
   }
   if (password.length < 6) {
     return res.status(400).json({ error: 'Kata sandi minimal terdiri dari 6 karakter.' });
   }
-  const normalizedRole = ['admin', 'guru', 'siswa'].includes(role) ? role : 'siswa';
-  const normalizedEmail = email.trim().toLowerCase();
+  if (role !== undefined && role !== null && role !== '' && role !== 'siswa') {
+    return res.status(403).json({
+      error: 'Registrasi publik hanya diperbolehkan untuk peran siswa. Akun guru dan admin dibuat oleh Admin Sekolah.',
+    });
+  }
 
-  const existing = db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail);
-  if (existing) {
+  const normalizedEmail = email.trim().toLowerCase();
+  if (db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail)) {
     return res.status(409).json({ error: 'Alamat email tersebut sudah terdaftar.' });
   }
 
+  const parsedClass = parseOptionalPositiveInt(class_id);
+  if (parsedClass.invalid) {
+    return res.status(400).json({ error: 'ID kelas tidak valid.' });
+  }
   let resolvedClassId = null;
-  if (normalizedRole === 'siswa' && class_id) {
-    const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(Number(class_id));
-    if (cls) resolvedClassId = cls.id;
+  if (parsedClass.value) {
+    const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(parsedClass.value);
+    if (!cls) return res.status(400).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+    resolvedClassId = cls.id;
   }
 
   const hash = bcrypt.hashSync(password, 10);
@@ -114,7 +326,7 @@ app.post('/api/auth/register', (req, res) => {
       name.trim(),
       normalizedEmail,
       hash,
-      normalizedRole,
+      'siswa',
       (identity_number || '').trim(),
       resolvedClassId
     );
@@ -131,7 +343,7 @@ app.post('/api/auth/register', (req, res) => {
     userName: user.name,
     userRole: user.role,
     action: 'register',
-    detail: `Mendaftar akun baru dengan peran ${user.role}`,
+    detail: 'Mendaftar akun baru dengan peran siswa',
   });
 
   res.status(201).json({ token: signToken(user), user });
@@ -139,15 +351,27 @@ app.post('/api/auth/register', (req, res) => {
 
 app.post('/api/auth/login', (req, res) => {
   const { email, password } = req.body || {};
-  if (!email?.trim() || !password) {
+  if (!isNonEmptyString(email) || typeof password !== 'string' || !password) {
     return res.status(400).json({ error: 'Masukkan email dan kata sandi.' });
   }
 
   const normalizedEmail = email.trim().toLowerCase();
+  const ip = req.ip || req.socket?.remoteAddress || 'local';
+
+  if (isLoginRateLimited(ip, normalizedEmail)) {
+    res.setHeader('Retry-After', String(Math.ceil(LOGIN_WINDOW_MS / 1000)));
+    return res.status(429).json({
+      error: 'Terlalu banyak percobaan masuk gagal. Silakan coba lagi beberapa menit lagi.',
+    });
+  }
+
   const row = db.prepare('SELECT * FROM users WHERE email = ?').get(normalizedEmail);
   if (!row || !bcrypt.compareSync(password, row.password_hash)) {
+    recordFailedLogin(ip, normalizedEmail);
     return res.status(401).json({ error: 'Email atau kata sandi tidak sesuai.' });
   }
+
+  clearFailedLogin(ip, normalizedEmail);
 
   const user = db
     .prepare(
@@ -307,6 +531,10 @@ app.get('/api/dashboard', requireAuth, (req, res) => {
     });
   }
 
+  if (user.role !== 'admin') {
+    return res.status(403).json({ error: 'Peran pengguna tidak dikenali.' });
+  }
+
   const counts = {
     totalUsers: db.prepare('SELECT COUNT(*) as c FROM users').get().c,
     totalAdmins: db.prepare("SELECT COUNT(*) as c FROM users WHERE role = 'admin'").get().c,
@@ -389,7 +617,10 @@ app.get('/api/subjects', requireAuth, (req, res) => {
 });
 
 app.get('/api/subjects/:id', requireAuth, (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID mata pelajaran tidak valid.' });
+  }
   const subject = db
     .prepare(
       `SELECT s.*, c.name as class_name, c.grade_level, c.academic_year, u.name as teacher_name, u.email as teacher_email
@@ -400,6 +631,9 @@ app.get('/api/subjects/:id', requireAuth, (req, res) => {
     )
     .get(id);
   if (!subject) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+  if (!canAccessSubject(req.user, id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses mata pelajaran ini.' });
+  }
 
   const students = db
     .prepare(
@@ -429,13 +663,31 @@ app.get('/api/admin/users', requireAuth, requireRole('admin', 'guru'), (req, res
 
 app.post('/api/admin/users', requireAuth, requireRole('admin'), (req, res) => {
   const { name, email, password, role, identity_number, class_id } = req.body || {};
-  if (!name?.trim() || !email?.trim() || !password || !['admin', 'guru', 'siswa'].includes(role)) {
+  if (!isNonEmptyString(name) || !isNonEmptyString(email) || typeof password !== 'string' || !['admin', 'guru', 'siswa'].includes(role)) {
     return res.status(400).json({ error: 'Lengkapi nama, email, kata sandi, dan peran pengguna.' });
+  }
+  if (!isValidEmail(email)) {
+    return res.status(400).json({ error: 'Format alamat email tidak valid.' });
+  }
+  if (password.length < 6) {
+    return res.status(400).json({ error: 'Kata sandi minimal terdiri dari 6 karakter.' });
   }
   const normalizedEmail = email.trim().toLowerCase();
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail)) {
     return res.status(409).json({ error: 'Email sudah digunakan pengguna lain.' });
   }
+
+  let resolvedClassId = null;
+  if (role === 'siswa') {
+    const parsedClass = parseOptionalPositiveInt(class_id);
+    if (parsedClass.invalid) return res.status(400).json({ error: 'ID kelas tidak valid.' });
+    if (parsedClass.value) {
+      const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(parsedClass.value);
+      if (!cls) return res.status(400).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+      resolvedClassId = cls.id;
+    }
+  }
+
   const hash = bcrypt.hashSync(password, 10);
   const info = db
     .prepare(
@@ -446,8 +698,8 @@ app.post('/api/admin/users', requireAuth, requireRole('admin'), (req, res) => {
       normalizedEmail,
       hash,
       role,
-      (identity_number || '').trim(),
-      role === 'siswa' && class_id ? Number(class_id) : null
+      typeof identity_number === 'string' ? identity_number.trim() : '',
+      resolvedClassId
     );
 
   logActivity({
@@ -468,27 +720,59 @@ app.post('/api/admin/users', requireAuth, requireRole('admin'), (req, res) => {
 });
 
 app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID pengguna tidak valid.' });
+  }
   const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
 
   const { name, email, password, role, identity_number, class_id } = req.body || {};
-  const nextRole = ['admin', 'guru', 'siswa'].includes(role) ? role : existing.role;
-  const nextEmail = (email || existing.email).trim().toLowerCase();
+  if (name !== undefined && !isNonEmptyString(name)) {
+    return res.status(400).json({ error: 'Nama pengguna harus berupa teks yang tidak kosong.' });
+  }
+  if (email !== undefined && !isValidEmail(email)) {
+    return res.status(400).json({ error: 'Format alamat email tidak valid.' });
+  }
+  if (password !== undefined && password !== '' && (typeof password !== 'string' || password.length < 6)) {
+    return res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+  }
+  if (role !== undefined && !['admin', 'guru', 'siswa'].includes(role)) {
+    return res.status(400).json({ error: 'Peran pengguna tidak valid.' });
+  }
+
+  const nextRole = role !== undefined ? role : existing.role;
+  const nextName = name !== undefined ? name.trim() : existing.name;
+  const nextEmail = email !== undefined ? email.trim().toLowerCase() : existing.email;
 
   const dup = db.prepare('SELECT id FROM users WHERE email = ? AND id != ?').get(nextEmail, id);
   if (dup) return res.status(409).json({ error: 'Email sudah digunakan oleh akun lain.' });
+
+  let nextClassId = existing.class_id;
+  if (nextRole !== 'siswa') {
+    nextClassId = null;
+  } else {
+    const parsedClass = parseOptionalPositiveInt(class_id);
+    if (parsedClass.invalid) return res.status(400).json({ error: 'ID kelas tidak valid.' });
+    if (parsedClass.provided) {
+      if (parsedClass.value) {
+        const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(parsedClass.value);
+        if (!cls) return res.status(400).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+      }
+      nextClassId = parsedClass.value;
+    }
+  }
 
   const nextHash = password && password.length >= 6 ? bcrypt.hashSync(password, 10) : existing.password_hash;
   db.prepare(
     'UPDATE users SET name = ?, email = ?, password_hash = ?, role = ?, identity_number = ?, class_id = ? WHERE id = ?'
   ).run(
-    (name || existing.name).trim(),
+    nextName,
     nextEmail,
     nextHash,
     nextRole,
     identity_number !== undefined ? String(identity_number).trim() : existing.identity_number,
-    nextRole === 'siswa' ? (class_id ? Number(class_id) : null) : null,
+    nextClassId,
     id
   );
 
@@ -497,7 +781,7 @@ app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), (req, res) =>
     userName: req.user.name,
     userRole: req.user.role,
     action: 'kelola_data',
-    detail: `Memperbarui data pengguna ${(name || existing.name).trim()}`,
+    detail: `Memperbarui data pengguna ${nextName}`,
   });
 
   const updated = db
@@ -510,12 +794,18 @@ app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), (req, res) =>
 });
 
 app.delete('/api/admin/users/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID pengguna tidak valid.' });
+  }
   if (id === req.user.id) {
     return res.status(400).json({ error: 'Anda tidak dapat menghapus akun yang sedang digunakan.' });
   }
   const existing = db.prepare('SELECT name, role FROM users WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
+
+  const subFiles = db.prepare('SELECT file_path FROM submissions WHERE student_id = ?').all(id);
+  for (const sf of subFiles) unlinkUploadSafe(sf.file_path);
 
   db.prepare('DELETE FROM users WHERE id = ?').run(id);
   logActivity({
@@ -530,12 +820,20 @@ app.delete('/api/admin/users/:id', requireAuth, requireRole('admin'), (req, res)
 
 app.post('/api/admin/classes', requireAuth, requireRole('admin'), (req, res) => {
   const { name, grade_level, academic_year, homeroom_teacher_id } = req.body || {};
-  if (!name?.trim() || !grade_level?.trim()) {
+  if (!isNonEmptyString(name) || !isNonEmptyString(grade_level)) {
     return res.status(400).json({ error: 'Nama kelas dan tingkat kelas wajib diisi.' });
   }
   if (db.prepare('SELECT id FROM classes WHERE name = ?').get(name.trim())) {
     return res.status(409).json({ error: 'Nama kelas sudah ada.' });
   }
+
+  const parsedTeacher = parseOptionalPositiveInt(homeroom_teacher_id);
+  if (parsedTeacher.invalid) return res.status(400).json({ error: 'ID wali kelas tidak valid.' });
+  if (parsedTeacher.value) {
+    const teacher = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'guru'").get(parsedTeacher.value);
+    if (!teacher) return res.status(400).json({ error: 'Wali kelas yang dipilih tidak ditemukan.' });
+  }
+
   const info = db
     .prepare(
       'INSERT INTO classes (name, grade_level, academic_year, homeroom_teacher_id) VALUES (?, ?, ?, ?)'
@@ -543,8 +841,8 @@ app.post('/api/admin/classes', requireAuth, requireRole('admin'), (req, res) => 
     .run(
       name.trim(),
       grade_level.trim(),
-      (academic_year || '2026/2027').trim(),
-      homeroom_teacher_id ? Number(homeroom_teacher_id) : null
+      isNonEmptyString(academic_year) ? academic_year.trim() : '2026/2027',
+      parsedTeacher.value ?? null
     );
 
   logActivity({
@@ -559,18 +857,40 @@ app.post('/api/admin/classes', requireAuth, requireRole('admin'), (req, res) => 
 });
 
 app.put('/api/admin/classes/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID kelas tidak valid.' });
+  }
   const existing = db.prepare('SELECT * FROM classes WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Kelas tidak ditemukan.' });
 
   const { name, grade_level, academic_year, homeroom_teacher_id } = req.body || {};
+  if (name !== undefined && !isNonEmptyString(name)) {
+    return res.status(400).json({ error: 'Nama kelas tidak boleh kosong.' });
+  }
+
+  let nextHomeroom = existing.homeroom_teacher_id;
+  const parsedTeacher = parseOptionalPositiveInt(homeroom_teacher_id);
+  if (parsedTeacher.invalid) return res.status(400).json({ error: 'ID wali kelas tidak valid.' });
+  if (parsedTeacher.provided) {
+    if (parsedTeacher.value) {
+      const teacher = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'guru'").get(parsedTeacher.value);
+      if (!teacher) return res.status(400).json({ error: 'Wali kelas yang dipilih tidak ditemukan.' });
+    }
+    nextHomeroom = parsedTeacher.value;
+  }
+
+  const nextName = name !== undefined ? name.trim() : existing.name;
+  const dup = db.prepare('SELECT id FROM classes WHERE name = ? AND id != ?').get(nextName, id);
+  if (dup) return res.status(409).json({ error: 'Nama kelas sudah ada.' });
+
   db.prepare(
     'UPDATE classes SET name = ?, grade_level = ?, academic_year = ?, homeroom_teacher_id = ? WHERE id = ?'
   ).run(
-    (name || existing.name).trim(),
-    (grade_level || existing.grade_level).trim(),
-    (academic_year || existing.academic_year).trim(),
-    homeroom_teacher_id ? Number(homeroom_teacher_id) : null,
+    nextName,
+    isNonEmptyString(grade_level) ? grade_level.trim() : existing.grade_level,
+    isNonEmptyString(academic_year) ? academic_year.trim() : existing.academic_year,
+    nextHomeroom,
     id
   );
 
@@ -579,14 +899,17 @@ app.put('/api/admin/classes/:id', requireAuth, requireRole('admin'), (req, res) 
     userName: req.user.name,
     userRole: req.user.role,
     action: 'kelola_data',
-    detail: `Memperbarui data kelas ${(name || existing.name).trim()}`,
+    detail: `Memperbarui data kelas ${nextName}`,
   });
 
   res.json(db.prepare('SELECT * FROM classes WHERE id = ?').get(id));
 });
 
 app.delete('/api/admin/classes/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID kelas tidak valid.' });
+  }
   const existing = db.prepare('SELECT name FROM classes WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Kelas tidak ditemukan.' });
 
@@ -603,9 +926,20 @@ app.delete('/api/admin/classes/:id', requireAuth, requireRole('admin'), (req, re
 
 app.post('/api/admin/subjects', requireAuth, requireRole('admin'), (req, res) => {
   const { code, name, description, class_id, teacher_id, schedule } = req.body || {};
-  if (!code?.trim() || !name?.trim() || !class_id) {
+  const parsedClass = parseOptionalPositiveInt(class_id);
+  if (!isNonEmptyString(code) || !isNonEmptyString(name) || !parsedClass.value) {
     return res.status(400).json({ error: 'Kode, nama mata pelajaran, dan kelas wajib diisi.' });
   }
+  const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(parsedClass.value);
+  if (!cls) return res.status(400).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+
+  const parsedTeacher = parseOptionalPositiveInt(teacher_id);
+  if (parsedTeacher.invalid) return res.status(400).json({ error: 'ID guru pengampu tidak valid.' });
+  if (parsedTeacher.value) {
+    const teacher = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'guru'").get(parsedTeacher.value);
+    if (!teacher) return res.status(400).json({ error: 'Guru pengampu tidak ditemukan.' });
+  }
+
   const info = db
     .prepare(
       'INSERT INTO subjects (code, name, description, class_id, teacher_id, schedule) VALUES (?, ?, ?, ?, ?, ?)'
@@ -613,10 +947,10 @@ app.post('/api/admin/subjects', requireAuth, requireRole('admin'), (req, res) =>
     .run(
       code.trim().toUpperCase(),
       name.trim(),
-      (description || '').trim(),
-      Number(class_id),
-      teacher_id ? Number(teacher_id) : null,
-      (schedule || '').trim()
+      typeof description === 'string' ? description.trim() : '',
+      cls.id,
+      parsedTeacher.value ?? null,
+      typeof schedule === 'string' ? schedule.trim() : ''
     );
 
   const subjectId = Number(info.lastInsertRowid);
@@ -633,19 +967,52 @@ app.post('/api/admin/subjects', requireAuth, requireRole('admin'), (req, res) =>
 });
 
 app.put('/api/admin/subjects/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID mata pelajaran tidak valid.' });
+  }
   const existing = db.prepare('SELECT * FROM subjects WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
 
   const { code, name, description, class_id, teacher_id, schedule } = req.body || {};
+  if (name !== undefined && !isNonEmptyString(name)) {
+    return res.status(400).json({ error: 'Nama mata pelajaran tidak boleh kosong.' });
+  }
+  if (code !== undefined && !isNonEmptyString(code)) {
+    return res.status(400).json({ error: 'Kode mata pelajaran tidak boleh kosong.' });
+  }
+
+  let nextClassId = existing.class_id;
+  const parsedClass = parseOptionalPositiveInt(class_id);
+  if (parsedClass.invalid) return res.status(400).json({ error: 'ID kelas tidak valid.' });
+  if (parsedClass.provided) {
+    if (!parsedClass.value) return res.status(400).json({ error: 'Mata pelajaran wajib memiliki kelas.' });
+    const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(parsedClass.value);
+    if (!cls) return res.status(400).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
+    nextClassId = cls.id;
+  }
+
+  // Partial update preserves teacher_id when omitted (BB-17).
+  let nextTeacherId = existing.teacher_id;
+  const parsedTeacher = parseOptionalPositiveInt(teacher_id);
+  if (parsedTeacher.invalid) return res.status(400).json({ error: 'ID guru pengampu tidak valid.' });
+  if (parsedTeacher.provided) {
+    if (parsedTeacher.value) {
+      const teacher = db.prepare("SELECT id FROM users WHERE id = ? AND role = 'guru'").get(parsedTeacher.value);
+      if (!teacher) return res.status(400).json({ error: 'Guru pengampu tidak ditemukan.' });
+    }
+    nextTeacherId = parsedTeacher.value;
+  }
+
+  const nextName = name !== undefined ? name.trim() : existing.name;
   db.prepare(
     'UPDATE subjects SET code = ?, name = ?, description = ?, class_id = ?, teacher_id = ?, schedule = ? WHERE id = ?'
   ).run(
-    (code || existing.code).trim().toUpperCase(),
-    (name || existing.name).trim(),
+    code !== undefined ? code.trim().toUpperCase() : existing.code,
+    nextName,
     description !== undefined ? String(description).trim() : existing.description,
-    class_id ? Number(class_id) : existing.class_id,
-    teacher_id ? Number(teacher_id) : null,
+    nextClassId,
+    nextTeacherId,
     schedule !== undefined ? String(schedule).trim() : existing.schedule,
     id
   );
@@ -655,7 +1022,7 @@ app.put('/api/admin/subjects/:id', requireAuth, requireRole('admin'), (req, res)
     userName: req.user.name,
     userRole: req.user.role,
     action: 'kelola_data',
-    detail: `Memperbarui mata pelajaran ${(name || existing.name).trim()}`,
+    detail: `Memperbarui mata pelajaran ${nextName}`,
     subjectId: id,
   });
 
@@ -663,9 +1030,15 @@ app.put('/api/admin/subjects/:id', requireAuth, requireRole('admin'), (req, res)
 });
 
 app.delete('/api/admin/subjects/:id', requireAuth, requireRole('admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID mata pelajaran tidak valid.' });
+  }
   const existing = db.prepare('SELECT name FROM subjects WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+
+  const matFiles = db.prepare('SELECT file_path FROM materials WHERE subject_id = ?').all(id);
+  for (const mf of matFiles) unlinkUploadSafe(mf.file_path);
 
   db.prepare('DELETE FROM subjects WHERE id = ?').run(id);
   logActivity({
@@ -724,11 +1097,27 @@ app.get('/api/materials', requireAuth, (req, res) => {
 
 app.post('/api/materials', requireAuth, requireRole('guru', 'admin'), uploadMaterial.single('file'), (req, res) => {
   const { subject_id, title, description, category, external_url } = req.body || {};
-  if (!subject_id || !title?.trim() || !['dokumen', 'presentasi', 'video'].includes(category)) {
+  const parsedSubjectId = parseStrictNumber(subject_id);
+  if (parsedSubjectId === null || !Number.isInteger(parsedSubjectId) || !isNonEmptyString(title) || !['dokumen', 'presentasi', 'video'].includes(category)) {
+    if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
     return res.status(400).json({ error: 'Mata pelajaran, judul materi, dan kategori wajib diisi.' });
   }
-  if (!req.file && !external_url?.trim()) {
+  if (!db.prepare('SELECT id FROM subjects WHERE id = ?').get(parsedSubjectId)) {
+    if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
+    return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+  }
+  if (!canManageSubject(req.user, parsedSubjectId)) {
+    if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
+    return res.status(403).json({ error: 'Anda tidak memiliki izin mengunggah materi pada mata pelajaran ini.' });
+  }
+
+  const cleanUrl = typeof external_url === 'string' ? external_url.trim() : '';
+  if (!req.file && !cleanUrl) {
     return res.status(400).json({ error: 'Unggah file materi atau sertakan tautan materi.' });
+  }
+  if (cleanUrl && !isValidHttpUrl(cleanUrl)) {
+    if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
+    return res.status(400).json({ error: 'Tautan eksternal harus menggunakan protokol http:// atau https://.' });
   }
 
   const filePath = req.file ? `/uploads/materials/${req.file.filename}` : '';
@@ -741,15 +1130,15 @@ app.post('/api/materials', requireAuth, requireRole('guru', 'admin'), uploadMate
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      Number(subject_id),
+      parsedSubjectId,
       req.user.id,
       title.trim(),
-      (description || '').trim(),
+      typeof description === 'string' ? description.trim() : '',
       category,
       filePath,
       fileName,
       fileMime,
-      (external_url || '').trim()
+      cleanUrl
     );
 
   logActivity({
@@ -758,19 +1147,21 @@ app.post('/api/materials', requireAuth, requireRole('guru', 'admin'), uploadMate
     userRole: req.user.role,
     action: 'upload_materi',
     detail: `Mengunggah materi ${category}: "${title.trim()}"`,
-    subjectId: Number(subject_id),
+    subjectId: parsedSubjectId,
   });
 
   res.status(201).json(db.prepare('SELECT * FROM materials WHERE id = ?').get(Number(info.lastInsertRowid)));
 });
 
 app.delete('/api/materials/:id', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID materi tidak valid.' });
   const existing = db.prepare('SELECT * FROM materials WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Materi tidak ditemukan.' });
-  if (req.user.role === 'guru' && existing.uploaded_by !== req.user.id) {
-    return res.status(403).json({ error: 'Anda hanya dapat menghapus materi yang Anda unggah.' });
+  if (req.user.role === 'guru' && existing.uploaded_by !== req.user.id && !canManageSubject(req.user, existing.subject_id)) {
+    return res.status(403).json({ error: 'Anda hanya dapat menghapus materi pada mata pelajaran yang Anda ampu.' });
   }
+  unlinkUploadSafe(existing.file_path);
   db.prepare('DELETE FROM materials WHERE id = ?').run(id);
   logActivity({
     userId: req.user.id,
@@ -784,9 +1175,13 @@ app.delete('/api/materials/:id', requireAuth, requireRole('guru', 'admin'), (req
 });
 
 app.post('/api/materials/:id/progress', requireAuth, (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID materi tidak valid.' });
   const mat = db.prepare('SELECT id, title, subject_id FROM materials WHERE id = ?').get(id);
   if (!mat) return res.status(404).json({ error: 'Materi tidak ditemukan.' });
+  if (!canAccessSubject(req.user, mat.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses materi ini.' });
+  }
 
   const existing = db
     .prepare('SELECT id FROM material_progress WHERE material_id = ? AND student_id = ?')
@@ -849,8 +1244,28 @@ app.get('/api/assignments', requireAuth, (req, res) => {
 
 app.post('/api/assignments', requireAuth, requireRole('guru', 'admin'), uploadAssignment.single('attachment'), (req, res) => {
   const { subject_id, title, instructions, due_date, max_score } = req.body || {};
-  if (!subject_id || !title?.trim() || !instructions?.trim() || !due_date) {
+  const parsedSubjectId = parseStrictNumber(subject_id);
+  if (parsedSubjectId === null || !Number.isInteger(parsedSubjectId) || !isNonEmptyString(title) || !isNonEmptyString(instructions) || !due_date) {
+    if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
     return res.status(400).json({ error: 'Mata pelajaran, judul tugas, instruksi, dan tenggat waktu wajib diisi.' });
+  }
+  if (!isValidDateString(due_date)) {
+    if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
+    return res.status(400).json({ error: 'Format tanggal tenggat tidak valid.' });
+  }
+  if (!db.prepare('SELECT id FROM subjects WHERE id = ?').get(parsedSubjectId)) {
+    if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
+    return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+  }
+  if (!canManageSubject(req.user, parsedSubjectId)) {
+    if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
+    return res.status(403).json({ error: 'Anda tidak memiliki izin membuat tugas pada mata pelajaran ini.' });
+  }
+
+  const parsedMax = max_score !== undefined && max_score !== '' ? parseStrictNumber(max_score) : 100;
+  if (parsedMax === null || parsedMax < 1 || parsedMax > 1000) {
+    if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
+    return res.status(400).json({ error: 'Skor maksimal harus berupa angka antara 1 dan 1000.' });
   }
 
   const attachmentPath = req.file ? `/uploads/assignments/${req.file.filename}` : '';
@@ -861,12 +1276,12 @@ app.post('/api/assignments', requireAuth, requireRole('guru', 'admin'), uploadAs
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      Number(subject_id),
+      parsedSubjectId,
       req.user.id,
       title.trim(),
       instructions.trim(),
       due_date,
-      Math.max(1, Number(max_score) || 100),
+      Math.round(parsedMax),
       attachmentPath,
       attachmentName
     );
@@ -877,16 +1292,24 @@ app.post('/api/assignments', requireAuth, requireRole('guru', 'admin'), uploadAs
     userRole: req.user.role,
     action: 'buat_tugas',
     detail: `Membuat tugas "${title.trim()}" dengan tenggat ${due_date.replace('T', ' ')}`,
-    subjectId: Number(subject_id),
+    subjectId: parsedSubjectId,
   });
 
   res.status(201).json(db.prepare('SELECT * FROM assignments WHERE id = ?').get(Number(info.lastInsertRowid)));
 });
 
 app.delete('/api/assignments/:id', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID tugas tidak valid.' });
   const existing = db.prepare('SELECT * FROM assignments WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+  if (!canManageSubject(req.user, existing.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus tugas ini.' });
+  }
+  unlinkUploadSafe(existing.attachment_path);
+  const subFiles = db.prepare('SELECT file_path FROM submissions WHERE assignment_id = ?').all(id);
+  for (const sf of subFiles) unlinkUploadSafe(sf.file_path);
+
   db.prepare('DELETE FROM assignments WHERE id = ?').run(id);
   logActivity({
     userId: req.user.id,
@@ -900,7 +1323,8 @@ app.delete('/api/assignments/:id', requireAuth, requireRole('guru', 'admin'), (r
 });
 
 app.get('/api/assignments/:id/submissions', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID tugas tidak valid.' });
   const assignment = db
     .prepare(
       `SELECT a.*, s.class_id, s.name as subject_name, c.name as class_name
@@ -909,6 +1333,9 @@ app.get('/api/assignments/:id/submissions', requireAuth, requireRole('guru', 'ad
     )
     .get(id);
   if (!assignment) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+  if (!canManageSubject(req.user, assignment.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin melihat pengumpulan tugas ini.' });
+  }
 
   const students = db
     .prepare(
@@ -926,11 +1353,22 @@ app.get('/api/assignments/:id/submissions', requireAuth, requireRole('guru', 'ad
 });
 
 app.post('/api/assignments/:id/submit', requireAuth, requireRole('siswa'), uploadSubmission.single('file'), (req, res) => {
-  const assignmentId = Number(req.params.id);
+  const assignmentId = parseStrictNumber(req.params.id);
+  if (assignmentId === null || !Number.isInteger(assignmentId)) {
+    if (req.file) unlinkUploadSafe(`/uploads/submissions/${req.file.filename}`);
+    return res.status(400).json({ error: 'ID tugas tidak valid.' });
+  }
   const assignment = db.prepare('SELECT * FROM assignments WHERE id = ?').get(assignmentId);
-  if (!assignment) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+  if (!assignment) {
+    if (req.file) unlinkUploadSafe(`/uploads/submissions/${req.file.filename}`);
+    return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+  }
+  if (!canAccessSubject(req.user, assignment.subject_id)) {
+    if (req.file) unlinkUploadSafe(`/uploads/submissions/${req.file.filename}`);
+    return res.status(403).json({ error: 'Anda tidak memiliki izin mengumpulkan tugas untuk kelas lain.' });
+  }
 
-  const answerText = (req.body?.answer_text || '').trim();
+  const answerText = typeof req.body?.answer_text === 'string' ? req.body.answer_text.trim() : '';
   const existing = db
     .prepare('SELECT * FROM submissions WHERE assignment_id = ? AND student_id = ?')
     .get(assignmentId, req.user.id);
@@ -939,6 +1377,9 @@ app.post('/api/assignments/:id/submit', requireAuth, requireRole('siswa'), uploa
     return res.status(400).json({ error: 'Tuliskan jawaban atau unggah berkas tugas terlebih dahulu.' });
   }
 
+  if (req.file && existing?.file_path) {
+    unlinkUploadSafe(existing.file_path);
+  }
   const filePath = req.file ? `/uploads/submissions/${req.file.filename}` : existing?.file_path || '';
   const fileName = req.file ? req.file.originalname : existing?.file_name || '';
   const isLate = new Date() > new Date(assignment.due_date) ? 1 : 0;
@@ -972,7 +1413,10 @@ app.post('/api/assignments/:id/submit', requireAuth, requireRole('siswa'), uploa
 });
 
 app.put('/api/submissions/:id/grade', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID pengumpulan tidak valid.' });
+  }
   const sub = db
     .prepare(
       `SELECT sub.*, a.title as assignment_title, a.max_score, a.subject_id, u.name as student_name
@@ -983,12 +1427,15 @@ app.put('/api/submissions/:id/grade', requireAuth, requireRole('guru', 'admin'),
     )
     .get(id);
   if (!sub) return res.status(404).json({ error: 'Pengumpulan tugas tidak ditemukan.' });
+  if (!canManageSubject(req.user, sub.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin menilai tugas pada mata pelajaran ini.' });
+  }
 
-  const score = Number(req.body?.score);
-  if (Number.isNaN(score) || score < 0 || score > sub.max_score) {
+  const score = parseStrictNumber(req.body?.score);
+  if (score === null || score < 0 || score > sub.max_score) {
     return res.status(400).json({ error: `Nilai harus berupa angka antara 0 dan ${sub.max_score}.` });
   }
-  const feedback = (req.body?.feedback || '').trim();
+  const feedback = typeof req.body?.feedback === 'string' ? req.body.feedback.trim() : '';
 
   db.prepare(
     `UPDATE submissions SET score = ?, feedback = ?, graded_by = ?, graded_at = datetime('now', 'localtime') WHERE id = ?`
@@ -1046,7 +1493,8 @@ app.get('/api/quizzes', requireAuth, (req, res) => {
 });
 
 app.get('/api/quizzes/:id', requireAuth, (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID kuis tidak valid.' });
   const quiz = db
     .prepare(
       `SELECT q.*, s.name as subject_name, s.code as subject_code, c.name as class_name
@@ -1057,11 +1505,33 @@ app.get('/api/quizzes/:id', requireAuth, (req, res) => {
     )
     .get(id);
   if (!quiz) return res.status(404).json({ error: 'Kuis tidak ditemukan.' });
+  if (!canAccessSubject(req.user, quiz.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses kuis ini.' });
+  }
 
   const myAttempt =
     req.user.role === 'siswa'
       ? db.prepare('SELECT * FROM quiz_attempts WHERE quiz_id = ? AND student_id = ?').get(id, req.user.id)
       : null;
+
+  let sessionStartedAt = null;
+  let remainingSeconds = null;
+  const isExpired = new Date() > new Date(quiz.due_date);
+
+  // Record server-side start time once so refreshing cannot reset the quiz timer.
+  if (req.user.role === 'siswa' && !myAttempt && !isExpired) {
+    const nowIso = new Date().toISOString();
+    db.prepare(
+      'INSERT OR IGNORE INTO quiz_sessions (quiz_id, student_id, started_at) VALUES (?, ?, ?)'
+    ).run(id, req.user.id, nowIso);
+    const session = db
+      .prepare('SELECT started_at FROM quiz_sessions WHERE quiz_id = ? AND student_id = ?')
+      .get(id, req.user.id);
+    sessionStartedAt = session.started_at;
+    const elapsedSec = Math.floor((Date.now() - new Date(sessionStartedAt).getTime()) / 1000);
+    const dueRemainingSec = Math.floor((new Date(quiz.due_date).getTime() - Date.now()) / 1000);
+    remainingSeconds = Math.max(0, Math.min(quiz.duration_minutes * 60 - elapsedSec, dueRemainingSec));
+  }
 
   const revealAnswers = req.user.role !== 'siswa' || Boolean(myAttempt);
   const rawQuestions = db
@@ -1080,6 +1550,9 @@ app.get('/api/quizzes/:id', requireAuth, (req, res) => {
 
   res.json({
     ...quiz,
+    is_expired: isExpired,
+    session_started_at: sessionStartedAt,
+    remaining_seconds: remainingSeconds,
     questions,
     my_attempt: myAttempt
       ? {
@@ -1093,19 +1566,65 @@ app.get('/api/quizzes/:id', requireAuth, (req, res) => {
 
 app.post('/api/quizzes', requireAuth, requireRole('guru', 'admin'), (req, res) => {
   const { subject_id, title, quiz_type, description, duration_minutes, due_date, questions } = req.body || {};
-  if (!subject_id || !title?.trim() || !due_date || !Array.isArray(questions) || questions.length === 0) {
+  const parsedSubjectId = parseStrictNumber(subject_id);
+  if (parsedSubjectId === null || !Number.isInteger(parsedSubjectId) || !isNonEmptyString(title) || !due_date || !Array.isArray(questions) || questions.length === 0) {
     return res.status(400).json({ error: 'Lengkapi data kuis dan tambahkan minimal satu soal.' });
   }
+  if (!isValidDateString(due_date)) {
+    return res.status(400).json({ error: 'Format tanggal batas waktu kuis tidak valid.' });
+  }
+  if (!db.prepare('SELECT id FROM subjects WHERE id = ?').get(parsedSubjectId)) {
+    return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+  }
+  if (!canManageSubject(req.user, parsedSubjectId)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin membuat kuis pada mata pelajaran ini.' });
+  }
 
+  const parsedDuration = duration_minutes !== undefined ? parseStrictNumber(duration_minutes) : 30;
+  if (parsedDuration === null || parsedDuration < 1 || parsedDuration > 300) {
+    return res.status(400).json({ error: 'Durasi kuis harus antara 1 sampai 300 menit.' });
+  }
+
+  const normalizedQuestions = [];
   for (let i = 0; i < questions.length; i += 1) {
     const q = questions[i];
-    if (!q.question_text?.trim()) {
+    if (!q || !isNonEmptyString(q.question_text)) {
       return res.status(400).json({ error: `Teks soal nomor ${i + 1} belum diisi.` });
     }
-    if (q.question_type !== 'esai') {
-      if (!Array.isArray(q.options) || q.options.filter((o) => String(o).trim()).length < 2) {
+    const isEssay = q.question_type === 'esai';
+    const points = q.points !== undefined ? parseStrictNumber(q.points) : 20;
+    if (points === null || points < 1 || points > 1000) {
+      return res.status(400).json({ error: `Bobot poin soal nomor ${i + 1} harus antara 1 dan 1000.` });
+    }
+    if (!isEssay) {
+      if (!Array.isArray(q.options)) {
+        return res.status(400).json({ error: `Soal pilihan ganda nomor ${i + 1} wajib memiliki daftar opsi.` });
+      }
+      const cleanOptions = q.options.map((o) => String(o ?? '').trim()).filter(Boolean);
+      if (cleanOptions.length < 2) {
         return res.status(400).json({ error: `Soal pilihan ganda nomor ${i + 1} minimal memiliki 2 opsi.` });
       }
+      const correctIdx = parseStrictNumber(q.correct_option ?? 0);
+      if (correctIdx === null || !Number.isInteger(correctIdx) || correctIdx < 0 || correctIdx >= cleanOptions.length) {
+        return res.status(400).json({
+          error: `Kunci jawaban soal nomor ${i + 1} berada di luar rentang opsi (0 sampai ${cleanOptions.length - 1}).`,
+        });
+      }
+      normalizedQuestions.push({
+        question_text: q.question_text.trim(),
+        question_type: 'pilihan_ganda',
+        options: cleanOptions,
+        correct_option: correctIdx,
+        points: Math.round(points),
+      });
+    } else {
+      normalizedQuestions.push({
+        question_text: q.question_text.trim(),
+        question_type: 'esai',
+        options: [],
+        correct_option: null,
+        points: Math.round(points),
+      });
     }
   }
 
@@ -1115,12 +1634,12 @@ app.post('/api/quizzes', requireAuth, requireRole('guru', 'admin'), (req, res) =
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
     .run(
-      Number(subject_id),
+      parsedSubjectId,
       req.user.id,
       title.trim(),
       quiz_type === 'ujian' ? 'ujian' : 'kuis',
-      (description || '').trim(),
-      Math.max(5, Number(duration_minutes) || 30),
+      typeof description === 'string' ? description.trim() : '',
+      Math.round(parsedDuration),
       due_date
     );
   const quizId = Number(info.lastInsertRowid);
@@ -1129,15 +1648,14 @@ app.post('/api/quizzes', requireAuth, requireRole('guru', 'admin'), (req, res) =
     `INSERT INTO quiz_questions (quiz_id, question_text, question_type, options_json, correct_option, points, sort_order)
      VALUES (?, ?, ?, ?, ?, ?, ?)`
   );
-  questions.forEach((q, idx) => {
-    const isEssay = q.question_type === 'esai';
+  normalizedQuestions.forEach((q, idx) => {
     insertQ.run(
       quizId,
-      q.question_text.trim(),
-      isEssay ? 'esai' : 'pilihan_ganda',
-      JSON.stringify(isEssay ? [] : q.options.map((o) => String(o).trim())),
-      isEssay ? null : Number(q.correct_option ?? 0),
-      Math.max(1, Number(q.points) || 20),
+      q.question_text,
+      q.question_type,
+      JSON.stringify(q.options),
+      q.correct_option,
+      q.points,
       idx + 1
     );
   });
@@ -1147,17 +1665,21 @@ app.post('/api/quizzes', requireAuth, requireRole('guru', 'admin'), (req, res) =
     userName: req.user.name,
     userRole: req.user.role,
     action: 'buat_kuis',
-    detail: `Menerbitkan ${quiz_type === 'ujian' ? 'ujian' : 'kuis'} "${title.trim()}" (${questions.length} soal)`,
-    subjectId: Number(subject_id),
+    detail: `Menerbitkan ${quiz_type === 'ujian' ? 'ujian' : 'kuis'} "${title.trim()}" (${normalizedQuestions.length} soal)`,
+    subjectId: parsedSubjectId,
   });
 
   res.status(201).json({ id: quizId });
 });
 
 app.delete('/api/quizzes/:id', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID kuis tidak valid.' });
   const existing = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Kuis tidak ditemukan.' });
+  if (!canManageSubject(req.user, existing.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus kuis ini.' });
+  }
   db.prepare('DELETE FROM quizzes WHERE id = ?').run(id);
   logActivity({
     userId: req.user.id,
@@ -1171,9 +1693,13 @@ app.delete('/api/quizzes/:id', requireAuth, requireRole('guru', 'admin'), (req, 
 });
 
 app.post('/api/quizzes/:id/attempt', requireAuth, requireRole('siswa'), (req, res) => {
-  const quizId = Number(req.params.id);
+  const quizId = parseStrictNumber(req.params.id);
+  if (quizId === null || !Number.isInteger(quizId)) return res.status(400).json({ error: 'ID kuis tidak valid.' });
   const quiz = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(quizId);
   if (!quiz) return res.status(404).json({ error: 'Kuis tidak ditemukan.' });
+  if (!canAccessSubject(req.user, quiz.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin mengerjakan kuis kelas lain.' });
+  }
 
   const existing = db
     .prepare('SELECT id FROM quiz_attempts WHERE quiz_id = ? AND student_id = ?')
@@ -1182,8 +1708,26 @@ app.post('/api/quizzes/:id/attempt', requireAuth, requireRole('siswa'), (req, re
     return res.status(409).json({ error: 'Anda sudah mengumpulkan kuis ini sebelumnya.' });
   }
 
-  const answers = req.body?.answers || {};
-  const startedAt = req.body?.started_at || new Date().toISOString();
+  // Enforce server-side deadline and duration (BB-36).
+  const nowMs = Date.now();
+  const dueMs = new Date(quiz.due_date).getTime();
+  if (!Number.isNaN(dueMs) && nowMs > dueMs) {
+    return res.status(400).json({ error: 'Tenggat waktu pengumpulan kuis telah berakhir.' });
+  }
+
+  const session = db
+    .prepare('SELECT started_at FROM quiz_sessions WHERE quiz_id = ? AND student_id = ?')
+    .get(quizId, req.user.id);
+  const startedAt = session?.started_at || new Date(nowMs).toISOString();
+  const GRACE_MS = 15 * 1000;
+  if (session) {
+    const startMs = new Date(session.started_at).getTime();
+    if (!Number.isNaN(startMs) && nowMs - startMs > quiz.duration_minutes * 60 * 1000 + GRACE_MS) {
+      return res.status(400).json({ error: 'Durasi pengerjaan kuis telah habis.' });
+    }
+  }
+
+  const answers = req.body?.answers && typeof req.body.answers === 'object' ? req.body.answers : {};
   const questions = db.prepare('SELECT * FROM quiz_questions WHERE quiz_id = ?').all(quizId);
 
   let autoScore = 0;
@@ -1195,8 +1739,8 @@ app.post('/api/quizzes/:id/attempt', requireAuth, requireRole('siswa'), (req, re
     if (q.question_type === 'esai') {
       hasEssay = true;
     } else {
-      const selected = answers[String(q.id)];
-      if (selected !== undefined && selected !== null && Number(selected) === Number(q.correct_option)) {
+      const selected = parseStrictNumber(answers[String(q.id)]);
+      if (selected !== null && selected === Number(q.correct_option)) {
         autoScore += q.points;
       }
     }
@@ -1240,9 +1784,13 @@ app.post('/api/quizzes/:id/attempt', requireAuth, requireRole('siswa'), (req, re
 });
 
 app.get('/api/quizzes/:id/attempts', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const quizId = Number(req.params.id);
+  const quizId = parseStrictNumber(req.params.id);
+  if (quizId === null || !Number.isInteger(quizId)) return res.status(400).json({ error: 'ID kuis tidak valid.' });
   const quiz = db.prepare('SELECT * FROM quizzes WHERE id = ?').get(quizId);
   if (!quiz) return res.status(404).json({ error: 'Kuis tidak ditemukan.' });
+  if (!canManageSubject(req.user, quiz.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin melihat hasil kuis ini.' });
+  }
 
   const questions = db
     .prepare('SELECT * FROM quiz_questions WHERE quiz_id = ? ORDER BY sort_order, id')
@@ -1268,7 +1816,8 @@ app.get('/api/quizzes/:id/attempts', requireAuth, requireRole('guru', 'admin'), 
 });
 
 app.put('/api/quiz-attempts/:id/grade', requireAuth, requireRole('guru', 'admin'), (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID percobaan kuis tidak valid.' });
   const attempt = db
     .prepare(
       `SELECT qa.*, q.title as quiz_title, q.subject_id, u.name as student_name
@@ -1279,8 +1828,11 @@ app.put('/api/quiz-attempts/:id/grade', requireAuth, requireRole('guru', 'admin'
     )
     .get(id);
   if (!attempt) return res.status(404).json({ error: 'Hasil kuis tidak ditemukan.' });
+  if (!canManageSubject(req.user, attempt.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin menilai kuis pada mata pelajaran ini.' });
+  }
 
-  const essayScores = req.body?.essay_scores || {};
+  const essayScores = req.body?.essay_scores && typeof req.body.essay_scores === 'object' ? req.body.essay_scores : {};
   const essayQuestions = db
     .prepare("SELECT id, points FROM quiz_questions WHERE quiz_id = ? AND question_type = 'esai'")
     .all(attempt.quiz_id);
@@ -1288,9 +1840,14 @@ app.put('/api/quiz-attempts/:id/grade', requireAuth, requireRole('guru', 'admin'
   let manualScore = 0;
   const sanitized = {};
   for (const q of essayQuestions) {
-    const val = Math.min(q.points, Math.max(0, Number(essayScores[String(q.id)] || 0)));
-    sanitized[String(q.id)] = val;
-    manualScore += val;
+    const rawVal = essayScores[String(q.id)];
+    const parsed = parseStrictNumber(rawVal);
+    if (parsed === null) {
+      return res.status(400).json({ error: 'Skor esai harus berupa angka yang valid.' });
+    }
+    const clamped = Math.min(q.points, Math.max(0, parsed));
+    sanitized[String(q.id)] = clamped;
+    manualScore += clamped;
   }
 
   const totalScore = attempt.auto_score + manualScore;
@@ -1354,7 +1911,7 @@ app.get('/api/grades', requireAuth, (req, res) => {
         }
       }
       for (const q of quizzes) {
-        if (q.percentage !== null && q.percentage !== undefined) {
+        if (q.percentage !== null && q.percentage !== undefined && !q.needs_manual_grading) {
           scoreValues.push(q.percentage);
         }
       }
@@ -1368,7 +1925,6 @@ app.get('/api/grades', requireAuth, (req, res) => {
     return res.json({ role: 'siswa', subjects: detailed });
   }
 
-  // Guru & Admin gradebook
   const { subjectId } = req.query;
   const allowedIds = getAccessibleSubjectIds(user);
   if (allowedIds.length === 0) return res.json({ role: user.role, subjects: [], rows: [] });
@@ -1424,7 +1980,7 @@ app.get('/api/grades', requireAuth, (req, res) => {
     }
     for (const q of quizzes) {
       const qa = qaMap[q.id];
-      if (qa && qa.percentage !== null && qa.percentage !== undefined) {
+      if (qa && qa.percentage !== null && qa.percentage !== undefined && !qa.needs_manual_grading) {
         numericScores.push(qa.percentage);
       }
     }
@@ -1463,8 +2019,13 @@ app.get('/api/forum', requireAuth, (req, res) => {
   const params = [];
 
   if (subjectId) {
+    const sid = parseStrictNumber(subjectId);
+    if (sid === null || !Number.isInteger(sid)) return res.status(400).json({ error: 'ID mata pelajaran tidak valid.' });
+    if (!canAccessSubject(user, sid)) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengakses forum mata pelajaran ini.' });
+    }
     where.push('fp.subject_id = ?');
-    params.push(Number(subjectId));
+    params.push(sid);
   } else if (user.role !== 'admin') {
     if (allowedIds.length > 0) {
       where.push(`(fp.subject_id IS NULL OR fp.subject_id IN (${allowedIds.map(() => '?').join(',')}))`);
@@ -1505,7 +2066,7 @@ app.get('/api/forum', requireAuth, (req, res) => {
 
 app.post('/api/forum', requireAuth, (req, res) => {
   const { subject_id, post_type, is_pinned, title, content } = req.body || {};
-  if (!title?.trim() || !content?.trim()) {
+  if (!isNonEmptyString(title) || !isNonEmptyString(content)) {
     return res.status(400).json({ error: 'Judul dan isi kiriman wajib diisi.' });
   }
   const resolvedType =
@@ -1516,12 +2077,16 @@ app.post('/api/forum', requireAuth, (req, res) => {
 
   let classId = null;
   let subjectIdVal = null;
-  if (subject_id) {
-    const sub = db.prepare('SELECT id, class_id FROM subjects WHERE id = ?').get(Number(subject_id));
-    if (sub) {
-      subjectIdVal = sub.id;
-      classId = sub.class_id;
+  const parsedSub = parseOptionalPositiveInt(subject_id);
+  if (parsedSub.invalid) return res.status(400).json({ error: 'ID mata pelajaran tidak valid.' });
+  if (parsedSub.value) {
+    const sub = db.prepare('SELECT id, class_id FROM subjects WHERE id = ?').get(parsedSub.value);
+    if (!sub) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
+    if (!canAccessSubject(req.user, sub.id)) {
+      return res.status(403).json({ error: 'Anda tidak memiliki izin mengirim di forum mata pelajaran ini.' });
     }
+    subjectIdVal = sub.id;
+    classId = sub.class_id;
   }
 
   const info = db
@@ -1544,11 +2109,15 @@ app.post('/api/forum', requireAuth, (req, res) => {
 });
 
 app.post('/api/forum/:id/replies', requireAuth, (req, res) => {
-  const postId = Number(req.params.id);
+  const postId = parseStrictNumber(req.params.id);
+  if (postId === null || !Number.isInteger(postId)) return res.status(400).json({ error: 'ID kiriman tidak valid.' });
   const post = db.prepare('SELECT id, title, subject_id FROM forum_posts WHERE id = ?').get(postId);
   if (!post) return res.status(404).json({ error: 'Kiriman forum tidak ditemukan.' });
+  if (post.subject_id && !canAccessSubject(req.user, post.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin membalas diskusi mata pelajaran ini.' });
+  }
 
-  const content = (req.body?.content || '').trim();
+  const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
   if (!content) return res.status(400).json({ error: 'Isi balasan tidak boleh kosong.' });
 
   const info = db
@@ -1575,10 +2144,15 @@ app.post('/api/forum/:id/replies', requireAuth, (req, res) => {
 });
 
 app.delete('/api/forum/:id', requireAuth, (req, res) => {
-  const id = Number(req.params.id);
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) return res.status(400).json({ error: 'ID kiriman tidak valid.' });
   const post = db.prepare('SELECT * FROM forum_posts WHERE id = ?').get(id);
   if (!post) return res.status(404).json({ error: 'Kiriman tidak ditemukan.' });
-  if (post.author_id !== req.user.id && req.user.role !== 'admin' && req.user.role !== 'guru') {
+  const canDelete =
+    post.author_id === req.user.id ||
+    req.user.role === 'admin' ||
+    (post.subject_id && canManageSubject(req.user, post.subject_id));
+  if (!canDelete) {
     return res.status(403).json({ error: 'Anda tidak memiliki izin menghapus kiriman ini.' });
   }
   db.prepare('DELETE FROM forum_posts WHERE id = ?').run(id);
@@ -1615,7 +2189,7 @@ app.get('/api/activity', requireAuth, requireRole('guru', 'admin'), (req, res) =
     where.push('al.subject_id = ?');
     params.push(Number(subjectId));
   }
-  if (q?.trim()) {
+  if (typeof q === 'string' && q.trim()) {
     where.push('(al.user_name LIKE ? OR al.detail LIKE ?)');
     params.push(`%${q.trim()}%`, `%${q.trim()}%`);
   }
@@ -1631,7 +2205,6 @@ app.get('/api/activity', requireAuth, requireRole('guru', 'admin'), (req, res) =
     )
     .all(...params);
 
-  // Per-student participation table computed strictly from real database records.
   let studentWhere = "u.role = 'siswa'";
   const studentParams = [];
   if (user.role === 'guru') {
@@ -1675,10 +2248,22 @@ if (fs.existsSync(DIST_DIR)) {
   });
 }
 
-app.use((err, _req, res, _next) => {
+// Never leak internal database or stack errors to clients.
+app.use((err, _req, res, next) => {
+  if (res.headersSent) return next(err);
+  if (err instanceof multer.MulterError) {
+    return res.status(400).json({ error: 'Gagal mengunggah berkas. Periksa ukuran atau format berkas.' });
+  }
+  if (err && typeof err.status === 'number' && err.status >= 400 && err.status < 500) {
+    return res.status(err.status).json({ error: err.message });
+  }
   console.error(err);
-  res.status(500).json({ error: err.message || 'Terjadi kesalahan pada server.' });
+  return res.status(500).json({ error: 'Terjadi kesalahan internal pada server.' });
 });
+
+if (!process.env.JWT_SECRET) {
+  console.warn('Peringatan: JWT_SECRET belum diatur di environment, menggunakan nilai cadangan lokal.');
+}
 
 app.listen(PORT, () => {
   console.log(`Server E-Learning SMA Nusa Merah Putih berjalan di http://localhost:${PORT}`);

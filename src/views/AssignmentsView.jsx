@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { apiRequest } from '../api.js';
+import { apiRequest, downloadAuthorizedFile } from '../api.js';
 import {
   Modal,
   StatePanel,
@@ -291,13 +291,17 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
                     </div>
                     {task.attachment_path && (
                       <div>
-                        <a
+                        <button
+                          type="button"
                           className="btn btn-secondary btn-sm"
-                          href={task.attachment_path}
-                          download={task.attachment_name}
+                          onClick={() =>
+                            downloadAuthorizedFile(task.attachment_path, task.attachment_name).catch((err) =>
+                              setError(err.message)
+                            )
+                          }
                         >
                           Lampiran Guru: {task.attachment_name}
-                        </a>
+                        </button>
                       </div>
                     )}
                     {user.role === 'siswa' && sub?.feedback && (
@@ -565,13 +569,17 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
                         )}
                         {st.file_path && (
                           <div>
-                            <a
+                            <button
+                              type="button"
                               className="btn btn-secondary btn-sm"
-                              href={st.file_path}
-                              download={st.file_name}
+                              onClick={() =>
+                                downloadAuthorizedFile(st.file_path, st.file_name).catch((err) =>
+                                  setGradeMsg(err.message)
+                                )
+                              }
                             >
                               Unduh Berkas Siswa: {st.file_name}
-                            </a>
+                            </button>
                           </div>
                         )}
 

@@ -126,8 +126,16 @@ export function initDatabase() {
       question_type TEXT NOT NULL CHECK(question_type IN ('pilihan_ganda', 'esai')) DEFAULT 'pilihan_ganda',
       options_json TEXT DEFAULT '[]',
       correct_option INTEGER,
-      points INTEGER NOT NULL DEFAULT 25,
+      points INTEGER NOT NULL DEFAULT 20,
       sort_order INTEGER NOT NULL DEFAULT 0
+    );
+
+    CREATE TABLE IF NOT EXISTS quiz_sessions (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      quiz_id INTEGER NOT NULL REFERENCES quizzes(id) ON DELETE CASCADE,
+      student_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      started_at TEXT NOT NULL,
+      UNIQUE(quiz_id, student_id)
     );
 
     CREATE TABLE IF NOT EXISTS quiz_attempts (
@@ -257,18 +265,15 @@ function seedStarterData() {
       'Selasa & Jumat, 09.15 - 10.45'
     ).lastInsertRowid
   );
-  const sejId = Number(
-    insertSubject.run(
-      'SEJ-11',
-      'Sejarah Indonesia',
-      'Kajian pergerakan nasional Indonesia hingga proklamasi kemerdekaan dan pembentukan pemerintahan awal.',
-      classXI,
-      guruBindId,
-      'Rabu, 10.00 - 11.30'
-    ).lastInsertRowid
+  insertSubject.run(
+    'SEJ-11',
+    'Sejarah Indonesia',
+    'Kajian pergerakan nasional Indonesia hingga proklamasi kemerdekaan dan pembentukan pemerintahan awal.',
+    classXI,
+    guruBindId,
+    'Rabu, 10.00 - 11.30'
   );
 
-  // Create real local sample files so material preview and download work offline.
   const docFile = 'modul-fungsi-kuadrat.txt';
   fs.writeFileSync(
     path.join(MATERIALS_DIR, docFile),
@@ -296,18 +301,23 @@ function seedStarterData() {
     'utf8'
   );
 
-  const slideFile = 'salindia-teks-eksposisi.html';
+  const slideFile = 'salindia-teks-eksposisi.txt';
   fs.writeFileSync(
     path.join(MATERIALS_DIR, slideFile),
-    `<!doctype html><html lang="id"><head><meta charset="utf-8"><title>Salindia Teks Eksposisi</title>
-<style>body{font-family:Georgia,serif;background:#faf7f2;color:#18263c;max-width:740px;margin:2rem auto;padding:0 1.5rem;line-height:1.65}
-section{background:#fff;border:1px solid #d9d0c1;border-top:3px solid #1b365d;padding:1.5rem;margin-bottom:1.25rem;border-radius:6px}
-h1,h2{margin-top:0} .tag{font-family:sans-serif;font-size:.8rem;color:#a93b24;font-weight:700}</style></head>
-<body><h1>Presentasi: Struktur Teks Eksposisi</h1>
-<section><div class="tag">SLIDE 1 / 3</div><h2>Pengertian</h2><p>Teks eksposisi memaparkan gagasan atau pendapat penulis yang didukung fakta dan argumen logis untuk memperluas wawasan pembaca.</p></section>
-<section><div class="tag">SLIDE 2 / 3</div><h2>Struktur Utama</h2><ul><li><strong>Tesis:</strong> pernyataan pendapat awal penulis.</li><li><strong>Argumentasi:</strong> rangkaian bukti, data, dan penalaran.</li><li><strong>Penegasan Ulang:</strong> ringkasan penguat posisi penulis.</li></ul></section>
-<section><div class="tag">SLIDE 3 / 3</div><h2>Kaidah Kebahasaan</h2><p>Menggunakan kata teknis sesuai topik, konjungsi kausalitas (karena, sehingga, akibatnya), serta kalimat baku yang objektif.</p></section>
-</body></html>`,
+    [
+      'PRESENTASI: STRUKTUR TEKS EKSPOSISI (BAHASA INDONESIA KELAS X)',
+      '',
+      '[SLIDE 1 / 3] Pengertian',
+      'Teks eksposisi memaparkan gagasan atau pendapat penulis yang didukung fakta dan argumen logis untuk memperluas wawasan pembaca.',
+      '',
+      '[SLIDE 2 / 3] Struktur Utama',
+      '- Tesis: pernyataan pendapat awal penulis.',
+      '- Argumentasi: rangkaian bukti, data, dan penalaran.',
+      '- Penegasan Ulang: ringkasan penguat posisi penulis.',
+      '',
+      '[SLIDE 3 / 3] Kaidah Kebahasaan',
+      'Menggunakan kata teknis sesuai topik, konjungsi kausalitas (karena, sehingga, akibatnya), serta kalimat baku yang objektif.',
+    ].join('\n'),
     'utf8'
   );
 
@@ -336,7 +346,7 @@ h1,h2{margin-top:0} .tag{font-family:sans-serif;font-size:.8rem;color:#a93b24;fo
     'presentasi',
     `/uploads/materials/${slideFile}`,
     slideFile,
-    'text/html',
+    'text/plain',
     ''
   );
   insertMaterial.run(
@@ -367,15 +377,13 @@ h1,h2{margin-top:0} .tag{font-family:sans-serif;font-size:.8rem;color:#a93b24;fo
       100
     ).lastInsertRowid
   );
-  const task2 = Number(
-    insertAssignment.run(
-      bindId,
-      guruBindId,
-      'Menulis Kerangka Teks Eksposisi Isu Lingkungan Sekolah',
-      'Susun kerangka teks eksposisi sepanjang 3 paragraf yang memuat Tesis, Argumentasi berdasar pengamatan di lingkungan sekolah, dan Penegasan Ulang.',
-      addDaysIso(5),
-      100
-    ).lastInsertRowid
+  insertAssignment.run(
+    bindId,
+    guruBindId,
+    'Menulis Kerangka Teks Eksposisi Isu Lingkungan Sekolah',
+    'Susun kerangka teks eksposisi sepanjang 3 paragraf yang memuat Tesis, Argumentasi berdasar pengamatan di lingkungan sekolah, dan Penegasan Ulang.',
+    addDaysIso(5),
+    100
   );
 
   db.prepare(`
@@ -454,16 +462,14 @@ h1,h2{margin-top:0} .tag{font-family:sans-serif;font-size:.8rem;color:#a93b24;fo
     INSERT INTO forum_posts (subject_id, class_id, author_id, post_type, is_pinned, title, content)
     VALUES (?, ?, ?, ?, ?, ?, ?)
   `);
-  const post1 = Number(
-    insertPost.run(
-      null,
-      null,
-      adminId,
-      'pengumuman',
-      1,
-      'Jadwal Penerbitan Materi dan Kuis Semester Ganjil 2026/2027',
-      'Seluruh siswa SMA Nusa Merah Putih diimbau memeriksa tenggat tugas dan kuis secara berkala di masing-masing mata pelajaran. Apabila kelas belum sesuai dengan daftar rombel, silakan hubungi Admin Tata Usaha.'
-    ).lastInsertRowid
+  insertPost.run(
+    null,
+    null,
+    adminId,
+    'pengumuman',
+    1,
+    'Jadwal Penerbitan Materi dan Kuis Semester Ganjil 2026/2027',
+    'Seluruh siswa SMA Nusa Merah Putih diimbau memeriksa tenggat tugas dan kuis secara berkala di masing-masing mata pelajaran. Apabila kelas belum sesuai dengan daftar rombel, silakan hubungi Admin Tata Usaha.'
   );
   const post2 = Number(
     insertPost.run(

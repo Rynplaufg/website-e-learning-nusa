@@ -20,7 +20,6 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
   const [regName, setRegName] = useState('');
   const [regEmail, setRegEmail] = useState('');
   const [regPassword, setRegPassword] = useState('');
-  const [regRole, setRegRole] = useState('siswa');
   const [regIdentity, setRegIdentity] = useState('');
   const [regClassId, setRegClassId] = useState('');
 
@@ -61,9 +60,9 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
           name: regName,
           email: regEmail,
           password: regPassword,
-          role: regRole,
+          role: 'siswa',
           identity_number: regIdentity,
-          class_id: regRole === 'siswa' ? regClassId : null,
+          class_id: regClassId || null,
         },
       });
       onAuthSuccess(data.token, data.user);
@@ -215,49 +214,34 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
               </div>
 
               <div className="field">
-                <label htmlFor="reg-role">Peran Akun</label>
+                <label htmlFor="reg-class">Kelas Siswa</label>
                 <select
-                  id="reg-role"
+                  id="reg-class"
                   className="select"
-                  value={regRole}
-                  onChange={(e) => setRegRole(e.target.value)}
+                  value={regClassId}
+                  onChange={(e) => setRegClassId(e.target.value)}
                 >
-                  <option value="siswa">Siswa</option>
-                  <option value="guru">Guru</option>
-                  <option value="admin">Admin Sekolah</option>
+                  <option value="">Pilih kelas</option>
+                  {classes.map((cls) => (
+                    <option key={cls.id} value={cls.id}>
+                      {cls.name} ({cls.academic_year})
+                    </option>
+                  ))}
                 </select>
+                <span className="field-hint">
+                  Pendaftaran publik khusus untuk akun siswa. Akun guru dan admin dibuat oleh Admin Sekolah.
+                </span>
               </div>
 
-              {regRole === 'siswa' && (
-                <div className="field">
-                  <label htmlFor="reg-class">Kelas</label>
-                  <select
-                    id="reg-class"
-                    className="select"
-                    value={regClassId}
-                    onChange={(e) => setRegClassId(e.target.value)}
-                  >
-                    <option value="">Pilih kelas</option>
-                    {classes.map((cls) => (
-                      <option key={cls.id} value={cls.id}>
-                        {cls.name} ({cls.academic_year})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              )}
-
               <div className="field">
-                <label htmlFor="reg-id">
-                  {regRole === 'siswa' ? 'NISN (opsional)' : regRole === 'guru' ? 'NIP (opsional)' : 'Kode Staf (opsional)'}
-                </label>
+                <label htmlFor="reg-id">NISN (opsional)</label>
                 <input
                   id="reg-id"
                   type="text"
                   className="input"
                   value={regIdentity}
                   onChange={(e) => setRegIdentity(e.target.value)}
-                  placeholder={regRole === 'siswa' ? 'Nomor induk siswa' : 'Nomor induk pegawai'}
+                  placeholder="Nomor induk siswa"
                 />
               </div>
 

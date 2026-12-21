@@ -94,9 +94,9 @@ export default function QuizzesView({ user, fixedSubjectId = null }) {
     loadData();
   }, [fixedSubjectId, filterSubject]);
 
-  // Countdown timer when student is actively taking a quiz
+  // Countdown timer synced with server-side quiz session.
   useEffect(() => {
-    if (!activeQuiz || activeQuiz.my_attempt || user.role !== 'siswa') return undefined;
+    if (!activeQuiz || activeQuiz.my_attempt || activeQuiz.is_expired || user.role !== 'siswa') return undefined;
     if (secondsLeft <= 0) {
       if (!submitLockRef.current) {
         submitLockRef.current = true;
@@ -117,8 +117,12 @@ export default function QuizzesView({ user, fixedSubjectId = null }) {
       setActiveQuiz(detail);
       setCurrentIdx(0);
       setAnswers(detail.my_attempt?.answers || {});
-      setStartedAt(new Date().toISOString());
-      setSecondsLeft((detail.duration_minutes || 20) * 60);
+      setStartedAt(detail.session_started_at || new Date().toISOString());
+      setSecondsLeft(
+        typeof detail.remaining_seconds === 'number'
+          ? detail.remaining_seconds
+          : (detail.duration_minutes || 20) * 60
+      );
       submitLockRef.current = false;
     } catch (err) {
       setError(err.message);
@@ -218,7 +222,7 @@ export default function QuizzesView({ user, fixedSubjectId = null }) {
   // Focused Quiz Taking / Result Review Screen
   if (activeQuiz) {
     const attempt = activeQuiz.my_attempt;
-    const isTaking = user.role === 'siswa' && !attempt;
+    const isTaking = user.role === 'siswa' && !attempt && !activeQuiz.is_expired;
     const currentQ = activeQuiz.questions[currentIdx];
 
     return (

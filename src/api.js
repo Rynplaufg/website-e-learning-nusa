@@ -35,3 +35,27 @@ export async function apiRequest(url, options = {}) {
   }
   return data;
 }
+
+export async function fetchAuthorizedBlob(url) {
+  const token = getToken();
+  const res = await fetch(url, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  });
+  if (!res.ok) {
+    const errData = await res.json().catch(() => ({}));
+    throw new Error(errData.error || `Berkas tidak dapat diakses (kode ${res.status}).`);
+  }
+  return res.blob();
+}
+
+export async function downloadAuthorizedFile(url, filename = 'berkas') {
+  const blob = await fetchAuthorizedBlob(url);
+  const blobUrl = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = blobUrl;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+}
