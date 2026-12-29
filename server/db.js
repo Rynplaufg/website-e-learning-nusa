@@ -85,6 +85,8 @@ export function initDatabase() {
       title TEXT NOT NULL,
       instructions TEXT NOT NULL,
       due_date TEXT NOT NULL,
+      extended_from TEXT DEFAULT '',
+      extension_note TEXT DEFAULT '',
       max_score INTEGER NOT NULL DEFAULT 100,
       attachment_path TEXT DEFAULT '',
       attachment_name TEXT DEFAULT '',
@@ -185,9 +187,39 @@ export function initDatabase() {
       subject_id INTEGER REFERENCES subjects(id) ON DELETE SET NULL,
       created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
     );
+
+    CREATE TABLE IF NOT EXISTS password_reset_requests (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      email TEXT NOT NULL,
+      reset_code TEXT NOT NULL,
+      code_hash TEXT NOT NULL,
+      expires_at TEXT NOT NULL,
+      used_at TEXT,
+      created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
+    );
   `);
 
+  // Safe schema migration for existing SQLite databases created before deadline extensions
+  const assignmentCols = new Set(
+    db.prepare('PRAGMA table_info(assignments)').all().map((col) => col.name)
+  );
+  if (!assignmentCols.has('extended_from')) {
+    db.exec("ALTER TABLE assignments ADD COLUMN extended_from TEXT DEFAULT ''");
+  }
+  if (!assignmentCols.has('extension_note')) {
+    db.exec("ALTER TABLE assignments ADD COLUMN extension_note TEXT DEFAULT ''");
+  }
+
   seedStarterData();
+}
+
+export function closeDatabase() {
+  try {
+    db.close();
+  } catch {
+    // Ignore if already closed during shutdown.
+  }
 }
 
 export function logActivity({ userId, userName, userRole, action, detail, subjectId = null }) {

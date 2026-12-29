@@ -7,12 +7,22 @@ import {
   formatDateTime,
 } from '../components/UiPrimitives.jsx';
 
+function formatLocalInputDate(dateObj) {
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${dateObj.getFullYear()}-${pad(dateObj.getMonth() + 1)}-${pad(dateObj.getDate())}T${pad(dateObj.getHours())}:${pad(dateObj.getMinutes())}`;
+}
+
 function defaultDueDateValue() {
   const d = new Date();
   d.setDate(d.getDate() + 3);
   d.setHours(23, 59, 0, 0);
-  const pad = (n) => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+  return formatLocalInputDate(d);
+}
+
+function computeExtendedDate(currentDueDate, extraHours) {
+  const currentMs = new Date(currentDueDate).getTime();
+  const baseMs = Number.isNaN(currentMs) ? Date.now() : Math.max(Date.now(), currentMs);
+  return formatLocalInputDate(new Date(baseMs + extraHours * 3600 * 1000));
 }
 
 export default function AssignmentsView({ user, fixedSubjectId = null }) {
@@ -44,6 +54,13 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
   const [reviewData, setReviewData] = useState(null);
   const [gradeInputs, setGradeInputs] = useState({});
   const [gradeMsg, setGradeMsg] = useState('');
+
+  // Teacher deadline extension modal (assignments only; excludes attendance & quizzes)
+  const [extendTarget, setExtendTarget] = useState(null);
+  const [extendDueDate, setExtendDueDate] = useState('');
+  const [extendNote, setExtendNote] = useState('');
+  const [extendError, setExtendError] = useState('');
+  const [extendSaving, setExtendSaving] = useState(false);
 
   const canManage = user.role === 'guru' || user.role === 'admin';
 
@@ -181,6 +198,35 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
     }
   }
 
+  function openExtendModal(task) {
+    setExtendTarget(task);
+    setExtendDueDate(computeExtendedDate(task.due_date, 24));
+    setExtendNote(task.extension_note || '');
+    setExtendError('');
+  }
+
+  async function handleExtendDeadline(e) {
+    e.preventDefault();
+    if (!extendTarget) return;
+    setExtendError('');
+    setExtendSaving(true);
+    try {
+      await apiRequest(`/api/assignments/${extendTarget.id}/extend`, {
+        method: 'PUT',
+        body: {
+          due_date: extendDueDate,
+          extension_note: extendNote,
+        },
+      });
+      setExtendTarget(null);
+      await loadData();
+    } catch (err) {
+      setExtendError(err.message);
+    } finally {
+      setExtendSaving(false);
+    }
+  }
+
   return (
     <div className="stack-lg">
       {!fixedSubjectId && (
@@ -270,6 +316,9 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
                         </span>
                       )}
                       <span className={`tag ${status.tone}`}>{status.label}</span>
+                      {task.extended_from && (
+                        <span className="tag tag-warning">Tenggat Diperpanjang</span>
+                      )}
                       {user.role === 'siswa' && sub && (
                         <span className={`tag ${sub.is_late ? 'tag-warning' : 'tag-success'}`}>
                           {sub.is_late ? 'Dikumpulkan (Terlambat)' : 'Sudah dikumpulkan'}
@@ -289,6 +338,12 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
                         ? ` | Terkumpul: ${task.submission_count}/${task.total_students} siswa (${task.graded_count} dinilai)`
                         : ''}
                     </div>
+                    {task.extended_from && (
+                      <div className="muted" style={{ fontSize: '0.82rem' }}>
+                        Tenggat awal: <span className="mono">{formatDateTime(task.extended_from)}</span>
+                        {task.extension_note ? ` | Alasan: ${task.extension_note}` : ''}
+                      </div>
+                    )}
                     {task.attachment_path && (
                       <div>
                         <button
@@ -332,6 +387,13 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
                           onClick={() => openReviewModal(task)}
                         >
                           Periksa & Nilai ({task.submission_count})
+                        </button>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => openExtendModal(task)}
+                        >
+                          Perpanjang Tenggat
                         </button>
                         <button
                           type="button"
@@ -637,6 +699,93 @@ export default function AssignmentsView({ user, fixedSubjectId = null }) {
               })
             )}
           </div>
+        )}
+      </Modal>
+      {/* Teacher Extend Deadline Modal */}
+      <Modal
+        open={Boolean(extendTarget)}
+        title={extendTarget ? `Perpanjang Tenggat: ${extendTarget.title}` : 'Perpanjang Tenggat Tugas'}
+        subtitle={
+          extendTarget ? `Tenggat saat ini: ${formatDateTime(extendTarget.due_date)}` : ''
+        }
+        onClose={() => setExtendTarget(null)}
+      >
+        {extendTarget && (
+          <form className="form-stack" onSubmit={handleExtendDeadline}>
+            {extendError && (
+              <div className="alert alert-error" role="alert">
+                <span>{extendError}</span>
+              </div>
+            )}
+
+            <div className="field">
+              <span className="field-hint">
+                Penambahan waktu hanya berlaku untuk tugas (tidak berlaku untuk absensi maupun kuis). Pengumpulan siswa yang masuk sebelum tenggat baru akan otomatis diperbarui menjadi tepat waktu.
+              </span>
+            </div>
+
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8 }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setExtendDueDate(computeExtendedDate(extendTarget.due_date, 24))}
+              >
+                +24 Jam
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setExtendDueDate(computeExtendedDate(extendTarget.due_date, 72))}
+              >
+                +3 Hari
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={() => setExtendDueDate(computeExtendedDate(extendTarget.due_date, 168))}
+              >
+                +7 Hari
+              </button>
+            </div>
+
+            <div className="field">
+              <label htmlFor="ext-due">Tenggat Pengumpulan Baru</label>
+              <input
+                id="ext-due"
+                type="datetime-local"
+                className="input"
+                value={extendDueDate}
+                onChange={(e) => setExtendDueDate(e.target.value)}
+                required
+              />
+            </div>
+
+            <div className="field">
+              <label htmlFor="ext-note">Alasan Perpanjangan (opsional)</label>
+              <input
+                id="ext-note"
+                type="text"
+                className="input"
+                maxLength={500}
+                value={extendNote}
+                onChange={(e) => setExtendNote(e.target.value)}
+                placeholder="Contoh: Tambahan waktu bagi siswa yang terkendala jaringan"
+              />
+            </div>
+
+            <div className="form-actions">
+              <button
+                type="button"
+                className="btn btn-secondary"
+                onClick={() => setExtendTarget(null)}
+              >
+                Batal
+              </button>
+              <button type="submit" className="btn btn-accent" disabled={extendSaving}>
+                {extendSaving ? 'Menyimpan...' : 'Simpan Tenggat Baru'}
+              </button>
+            </div>
+          </form>
         )}
       </Modal>
     </div>

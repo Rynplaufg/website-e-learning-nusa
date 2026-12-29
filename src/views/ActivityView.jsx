@@ -5,9 +5,13 @@ import { StatePanel, formatDateTime, roleLabel } from '../components/UiPrimitive
 const ACTION_LABELS = {
   login: 'Masuk Portal',
   register: 'Pendaftaran Akun',
+  ganti_sandi: 'Ganti Sandi',
+  minta_reset_sandi: 'Minta Reset Sandi',
+  reset_sandi: 'Reset Sandi',
   upload_materi: 'Unggah Materi',
   baca_materi: 'Selesai Materi',
   buat_tugas: 'Buat Tugas',
+  perpanjang_tugas: 'Perpanjang Tugas',
   kumpul_tugas: 'Kumpul Tugas',
   nilai_tugas: 'Penilaian Tugas',
   buat_kuis: 'Buat Kuis',

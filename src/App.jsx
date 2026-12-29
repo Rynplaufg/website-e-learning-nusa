@@ -9,6 +9,7 @@ import {
   IconForum,
   IconGrade,
   IconHome,
+  IconKey,
   IconLogout,
   IconMenu,
   IconMoon,
@@ -17,7 +18,7 @@ import {
   IconSun,
   IconTask,
 } from './components/Icons.jsx';
-import { Avatar, StatePanel, roleLabel } from './components/UiPrimitives.jsx';
+import { Avatar, Modal, StatePanel, roleLabel } from './components/UiPrimitives.jsx';
 import AuthView from './views/AuthView.jsx';
 import DashboardView from './views/DashboardView.jsx';
 import SubjectsView from './views/SubjectsView.jsx';
@@ -75,6 +76,15 @@ export default function App() {
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   const mobileMenuBtnRef = useRef(null);
 
+  // Self-service password change modal
+  const [pwdModalOpen, setPwdModalOpen] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [pwdError, setPwdError] = useState('');
+  const [pwdSuccess, setPwdSuccess] = useState('');
+  const [pwdSaving, setPwdSaving] = useState(false);
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme);
     localStorage.setItem(THEME_KEY, theme);
@@ -121,6 +131,45 @@ export default function App() {
     setActivePage('dashboard');
     setSelectedSubjectId(null);
     setMobileDrawerOpen(false);
+    setPwdModalOpen(false);
+  }
+
+  function openPasswordModal() {
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setPwdError('');
+    setPwdSuccess('');
+    setMobileDrawerOpen(false);
+    setPwdModalOpen(true);
+  }
+
+  async function handleChangePassword(e) {
+    e.preventDefault();
+    setPwdError('');
+    setPwdSuccess('');
+    if (newPassword !== confirmPassword) {
+      setPwdError('Konfirmasi kata sandi baru tidak cocok.');
+      return;
+    }
+    setPwdSaving(true);
+    try {
+      const data = await apiRequest('/api/auth/change-password', {
+        method: 'PUT',
+        body: {
+          current_password: currentPassword,
+          new_password: newPassword,
+        },
+      });
+      setPwdSuccess(data.message || 'Kata sandi berhasil diperbarui.');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    } catch (err) {
+      setPwdError(err.message);
+    } finally {
+      setPwdSaving(false);
+    }
   }
 
   function navigateTo(pageId) {
@@ -237,6 +286,16 @@ export default function App() {
           <button
             type="button"
             className="btn btn-secondary btn-sm"
+            onClick={openPasswordModal}
+            aria-label="Ganti kata sandi akun"
+            title="Ganti Sandi"
+          >
+            <IconKey />
+            <span className="nav-label">Ganti Sandi</span>
+          </button>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
             onClick={handleLogout}
             aria-label="Keluar dari akun"
             title="Keluar"
@@ -344,6 +403,83 @@ export default function App() {
           <span>Tahun Ajaran 2026/2027</span>
         </footer>
       </div>
+
+      <Modal
+        open={pwdModalOpen}
+        title="Ganti Kata Sandi"
+        subtitle="Perbarui kata sandi akun Anda secara berkala untuk menjaga keamanan akses."
+        onClose={() => setPwdModalOpen(false)}
+      >
+        <form className="form-stack" onSubmit={handleChangePassword}>
+          {pwdError && (
+            <div className="alert alert-error" role="alert">
+              <span>{pwdError}</span>
+            </div>
+          )}
+          {pwdSuccess && (
+            <div className="alert alert-success" role="status">
+              <span>{pwdSuccess}</span>
+            </div>
+          )}
+
+          <div className="field">
+            <label htmlFor="pwd-current">Kata Sandi Saat Ini</label>
+            <input
+              id="pwd-current"
+              type="password"
+              className="input"
+              value={currentPassword}
+              onChange={(e) => setCurrentPassword(e.target.value)}
+              autoComplete="current-password"
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="pwd-new">Kata Sandi Baru</label>
+            <input
+              id="pwd-new"
+              type="password"
+              className="input"
+              value={newPassword}
+              onChange={(e) => setNewPassword(e.target.value)}
+              autoComplete="new-password"
+              minLength={6}
+              maxLength={128}
+              placeholder="Minimal 6 karakter"
+              required
+            />
+          </div>
+
+          <div className="field">
+            <label htmlFor="pwd-confirm">Konfirmasi Kata Sandi Baru</label>
+            <input
+              id="pwd-confirm"
+              type="password"
+              className="input"
+              value={confirmPassword}
+              onChange={(e) => setConfirmPassword(e.target.value)}
+              autoComplete="new-password"
+              minLength={6}
+              maxLength={128}
+              required
+            />
+          </div>
+
+          <div className="form-actions">
+            <button
+              type="button"
+              className="btn btn-secondary"
+              onClick={() => setPwdModalOpen(false)}
+            >
+              Tutup
+            </button>
+            <button type="submit" className="btn btn-accent" disabled={pwdSaving}>
+              {pwdSaving ? 'Menyimpan...' : 'Simpan Kata Sandi'}
+            </button>
+          </div>
+        </form>
+      </Modal>
     </div>
   );
 }

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -8,6 +9,7 @@ import multer from 'multer';
 import {
   db,
   initDatabase,
+  closeDatabase,
   logActivity,
   UPLOADS_DIR,
   MATERIALS_DIR,
@@ -101,15 +103,23 @@ function unlinkUploadSafe(filePath) {
   }
 }
 
-// Validation helpers (BB-09, BB-11, BB-18, BB-28, BB-32, BB-38, BB-45)
+// Validation helpers (BB-09, BB-11, BB-18, BB-28, BB-32, BB-38, BB-45, Data Declaration #4)
 const EMAIL_RE = /^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/;
+const MAX_SHORT_TEXT = 160;
+const MAX_MEDIUM_TEXT = 500;
+const MAX_LONG_TEXT = 5000;
+const MAX_PASSWORD_LEN = 128;
 
 function isNonEmptyString(val) {
   return typeof val === 'string' && val.trim().length > 0;
 }
 
+function exceedsMaxLength(val, maxLen) {
+  return typeof val === 'string' && val.trim().length > maxLen;
+}
+
 function isValidEmail(val) {
-  return typeof val === 'string' && EMAIL_RE.test(val.trim());
+  return typeof val === 'string' && val.trim().length <= MAX_SHORT_TEXT && EMAIL_RE.test(val.trim());
 }
 
 function isValidHttpUrl(val) {
@@ -181,6 +191,43 @@ function recordFailedLogin(ip, email) {
 
 function clearFailedLogin(ip, email) {
   failedLoginBuckets.delete(`acc:${ip}:${email}`);
+}
+
+const RESET_WINDOW_MS = 15 * 60 * 1000;
+const MAX_RESET_ATTEMPTS = 5;
+const resetRateBuckets = new Map();
+
+function isResetRateLimited(ip, email) {
+  const now = Date.now();
+  const key = `rst:${ip}:${email}`;
+  const list = (resetRateBuckets.get(key) || []).filter((ts) => now - ts < RESET_WINDOW_MS);
+  if (list.length === 0) resetRateBuckets.delete(key);
+  else resetRateBuckets.set(key, list);
+  return list.length >= MAX_RESET_ATTEMPTS;
+}
+
+function recordResetAttempt(ip, email) {
+  const now = Date.now();
+  const key = `rst:${ip}:${email}`;
+  const list = (resetRateBuckets.get(key) || []).filter((ts) => now - ts < RESET_WINDOW_MS);
+  list.push(now);
+  resetRateBuckets.set(key, list);
+}
+
+function clearResetAttempts(ip, email) {
+  resetRateBuckets.delete(`rst:${ip}:${email}`);
+}
+
+function unlinkSubjectUploads(subjectId) {
+  const matFiles = db.prepare('SELECT file_path FROM materials WHERE subject_id = ?').all(subjectId);
+  for (const mf of matFiles) unlinkUploadSafe(mf.file_path);
+
+  const taskFiles = db.prepare('SELECT id, attachment_path FROM assignments WHERE subject_id = ?').all(subjectId);
+  for (const tf of taskFiles) {
+    unlinkUploadSafe(tf.attachment_path);
+    const subFiles = db.prepare('SELECT file_path FROM submissions WHERE assignment_id = ?').all(tf.id);
+    for (const sf of subFiles) unlinkUploadSafe(sf.file_path);
+  }
 }
 
 // Resource ownership helpers (BB-29, BB-39, BB-40, BB-41)
@@ -286,14 +333,20 @@ app.post('/api/auth/register', (req, res) => {
   if (!isNonEmptyString(name) || !isNonEmptyString(email) || typeof password !== 'string' || !password) {
     return res.status(400).json({ error: 'Nama lengkap, email, dan kata sandi wajib diisi dengan teks yang valid.' });
   }
+  if (exceedsMaxLength(name, MAX_SHORT_TEXT) || exceedsMaxLength(email, MAX_SHORT_TEXT)) {
+    return res.status(400).json({ error: `Nama dan email maksimal ${MAX_SHORT_TEXT} karakter.` });
+  }
   if (identity_number !== undefined && identity_number !== null && typeof identity_number !== 'string') {
     return res.status(400).json({ error: 'Nomor induk harus berupa teks.' });
+  }
+  if (exceedsMaxLength(identity_number, 64)) {
+    return res.status(400).json({ error: 'Nomor induk maksimal 64 karakter.' });
   }
   if (!isValidEmail(email)) {
     return res.status(400).json({ error: 'Format alamat email tidak valid.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Kata sandi minimal terdiri dari 6 karakter.' });
+  if (password.length < 6 || password.length > MAX_PASSWORD_LEN) {
+    return res.status(400).json({ error: `Kata sandi harus terdiri dari 6 sampai ${MAX_PASSWORD_LEN} karakter.` });
   }
   if (role !== undefined && role !== null && role !== '' && role !== 'siswa') {
     return res.status(403).json({
@@ -393,6 +446,159 @@ app.post('/api/auth/login', (req, res) => {
 
 app.get('/api/auth/me', requireAuth, (req, res) => {
   res.json({ user: req.user });
+});
+
+// Self-service password change (Lampiran Other Checks #5)
+app.put('/api/auth/change-password', requireAuth, (req, res) => {
+  const { current_password, new_password } = req.body || {};
+  if (typeof current_password !== 'string' || !current_password || typeof new_password !== 'string' || !new_password) {
+    return res.status(400).json({ error: 'Kata sandi saat ini dan kata sandi baru wajib diisi.' });
+  }
+  if (new_password.length < 6 || new_password.length > MAX_PASSWORD_LEN) {
+    return res.status(400).json({ error: `Kata sandi baru harus terdiri dari 6 sampai ${MAX_PASSWORD_LEN} karakter.` });
+  }
+  if (new_password === current_password) {
+    return res.status(400).json({ error: 'Kata sandi baru harus berbeda dari kata sandi saat ini.' });
+  }
+
+  const row = db.prepare('SELECT id, password_hash FROM users WHERE id = ?').get(req.user.id);
+  if (!row || !bcrypt.compareSync(current_password, row.password_hash)) {
+    return res.status(401).json({ error: 'Kata sandi saat ini tidak sesuai.' });
+  }
+
+  const nextHash = bcrypt.hashSync(new_password, 10);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, req.user.id);
+
+  logActivity({
+    userId: req.user.id,
+    userName: req.user.name,
+    userRole: req.user.role,
+    action: 'ganti_sandi',
+    detail: 'Memperbarui kata sandi akun secara mandiri',
+  });
+
+  res.json({ updated: true, message: 'Kata sandi berhasil diperbarui.' });
+});
+
+// Forgot password: generates a 6-digit recovery code viewable by Admin Tata Usaha (offline-safe)
+app.post('/api/auth/forgot-password', (req, res) => {
+  const { email } = req.body || {};
+  if (!isNonEmptyString(email) || !isValidEmail(email)) {
+    return res.status(400).json({ error: 'Masukkan alamat email terdaftar dengan format yang valid.' });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const ip = req.ip || req.socket?.remoteAddress || 'local';
+  if (isResetRateLimited(ip, normalizedEmail)) {
+    return res.status(429).json({
+      error: 'Terlalu banyak permintaan reset sandi. Silakan coba kembali beberapa menit lagi.',
+    });
+  }
+  recordResetAttempt(ip, normalizedEmail);
+
+  const userRow = db.prepare('SELECT id, name, email, role FROM users WHERE email = ?').get(normalizedEmail);
+  if (userRow) {
+    const code = String(crypto.randomInt(100000, 1000000));
+    const codeHash = bcrypt.hashSync(code, 10);
+    const expiresAt = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+
+    db.prepare(
+      "UPDATE password_reset_requests SET used_at = datetime('now', 'localtime') WHERE user_id = ? AND used_at IS NULL"
+    ).run(userRow.id);
+
+    db.prepare(
+      `INSERT INTO password_reset_requests (user_id, email, reset_code, code_hash, expires_at)
+       VALUES (?, ?, ?, ?, ?)`
+    ).run(userRow.id, userRow.email, code, codeHash, expiresAt);
+
+    logActivity({
+      userId: userRow.id,
+      userName: userRow.name,
+      userRole: userRow.role,
+      action: 'minta_reset_sandi',
+      detail: 'Mengajukan permintaan kode pemulihan kata sandi',
+    });
+  }
+
+  // Always return a generic response so account existence is never leaked.
+  res.json({
+    requested: true,
+    message:
+      'Permintaan pemulihan telah dicatat. Jika email terdaftar, hubungi Admin Tata Usaha untuk memperoleh kode pemulihan 6 digit.',
+  });
+});
+
+app.post('/api/auth/reset-password', (req, res) => {
+  const { email, code, new_password } = req.body || {};
+  if (!isNonEmptyString(email) || !isValidEmail(email)) {
+    return res.status(400).json({ error: 'Format alamat email tidak valid.' });
+  }
+  if (typeof code !== 'string' && typeof code !== 'number') {
+    return res.status(400).json({ error: 'Kode pemulihan 6 digit wajib diisi.' });
+  }
+  const cleanCode = String(code).trim();
+  if (!/^\d{6}$/.test(cleanCode)) {
+    return res.status(400).json({ error: 'Kode pemulihan harus berupa 6 digit angka.' });
+  }
+  if (typeof new_password !== 'string' || new_password.length < 6 || new_password.length > MAX_PASSWORD_LEN) {
+    return res.status(400).json({ error: `Kata sandi baru harus terdiri dari 6 sampai ${MAX_PASSWORD_LEN} karakter.` });
+  }
+
+  const normalizedEmail = email.trim().toLowerCase();
+  const ip = req.ip || req.socket?.remoteAddress || 'local';
+  if (isResetRateLimited(ip, `verify:${normalizedEmail}`)) {
+    return res.status(429).json({
+      error: 'Terlalu banyak percobaan kode pemulihan gagal. Silakan coba lagi nanti.',
+    });
+  }
+
+  const reqRow = db
+    .prepare(
+      `SELECT prr.*, u.name as user_name, u.role as user_role
+       FROM password_reset_requests prr
+       JOIN users u ON u.id = prr.user_id
+       WHERE prr.email = ? AND prr.used_at IS NULL
+       ORDER BY prr.id DESC LIMIT 1`
+    )
+    .get(normalizedEmail);
+
+  const isExpired = !reqRow || new Date(reqRow.expires_at).getTime() < Date.now();
+  if (!reqRow || isExpired || !bcrypt.compareSync(cleanCode, reqRow.code_hash)) {
+    recordResetAttempt(ip, `verify:${normalizedEmail}`);
+    return res.status(400).json({ error: 'Kode pemulihan tidak valid atau sudah kedaluwarsa.' });
+  }
+
+  clearResetAttempts(ip, `verify:${normalizedEmail}`);
+  clearResetAttempts(ip, normalizedEmail);
+
+  const nextHash = bcrypt.hashSync(new_password, 10);
+  db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(nextHash, reqRow.user_id);
+  db.prepare("UPDATE password_reset_requests SET used_at = datetime('now', 'localtime') WHERE id = ?").run(reqRow.id);
+
+  logActivity({
+    userId: reqRow.user_id,
+    userName: reqRow.user_name,
+    userRole: reqRow.user_role,
+    action: 'reset_sandi',
+    detail: 'Mengatur ulang kata sandi menggunakan kode pemulihan',
+  });
+
+  res.json({ reset: true, message: 'Kata sandi berhasil diatur ulang. Silakan masuk dengan kata sandi baru.' });
+});
+
+app.get('/api/admin/password-resets', requireAuth, requireRole('admin'), (_req, res) => {
+  const nowIso = new Date().toISOString();
+  const rows = db
+    .prepare(
+      `SELECT prr.id, prr.user_id, prr.email, prr.reset_code, prr.expires_at, prr.created_at,
+        u.name as user_name, u.role as user_role, u.identity_number
+       FROM password_reset_requests prr
+       JOIN users u ON u.id = prr.user_id
+       WHERE prr.used_at IS NULL AND prr.expires_at > ?
+       ORDER BY prr.id DESC`
+    )
+    .all(nowIso);
+  res.json(rows);
 });
 
 app.get('/api/dashboard', requireAuth, (req, res) => {
@@ -666,11 +872,14 @@ app.post('/api/admin/users', requireAuth, requireRole('admin'), (req, res) => {
   if (!isNonEmptyString(name) || !isNonEmptyString(email) || typeof password !== 'string' || !['admin', 'guru', 'siswa'].includes(role)) {
     return res.status(400).json({ error: 'Lengkapi nama, email, kata sandi, dan peran pengguna.' });
   }
+  if (exceedsMaxLength(name, MAX_SHORT_TEXT) || exceedsMaxLength(email, MAX_SHORT_TEXT) || exceedsMaxLength(identity_number, 64)) {
+    return res.status(400).json({ error: `Panjang teks melebihi batas (nama/email maksimal ${MAX_SHORT_TEXT} karakter).` });
+  }
   if (!isValidEmail(email)) {
     return res.status(400).json({ error: 'Format alamat email tidak valid.' });
   }
-  if (password.length < 6) {
-    return res.status(400).json({ error: 'Kata sandi minimal terdiri dari 6 karakter.' });
+  if (password.length < 6 || password.length > MAX_PASSWORD_LEN) {
+    return res.status(400).json({ error: `Kata sandi harus terdiri dari 6 sampai ${MAX_PASSWORD_LEN} karakter.` });
   }
   const normalizedEmail = email.trim().toLowerCase();
   if (db.prepare('SELECT id FROM users WHERE email = ?').get(normalizedEmail)) {
@@ -728,14 +937,14 @@ app.put('/api/admin/users/:id', requireAuth, requireRole('admin'), (req, res) =>
   if (!existing) return res.status(404).json({ error: 'Pengguna tidak ditemukan.' });
 
   const { name, email, password, role, identity_number, class_id } = req.body || {};
-  if (name !== undefined && !isNonEmptyString(name)) {
-    return res.status(400).json({ error: 'Nama pengguna harus berupa teks yang tidak kosong.' });
+  if (name !== undefined && (!isNonEmptyString(name) || exceedsMaxLength(name, MAX_SHORT_TEXT))) {
+    return res.status(400).json({ error: `Nama pengguna wajib diisi dan maksimal ${MAX_SHORT_TEXT} karakter.` });
   }
   if (email !== undefined && !isValidEmail(email)) {
     return res.status(400).json({ error: 'Format alamat email tidak valid.' });
   }
-  if (password !== undefined && password !== '' && (typeof password !== 'string' || password.length < 6)) {
-    return res.status(400).json({ error: 'Kata sandi baru minimal 6 karakter.' });
+  if (password !== undefined && password !== '' && (typeof password !== 'string' || password.length < 6 || password.length > MAX_PASSWORD_LEN)) {
+    return res.status(400).json({ error: `Kata sandi baru harus terdiri dari 6 sampai ${MAX_PASSWORD_LEN} karakter.` });
   }
   if (role !== undefined && !['admin', 'guru', 'siswa'].includes(role)) {
     return res.status(400).json({ error: 'Peran pengguna tidak valid.' });
@@ -822,6 +1031,9 @@ app.post('/api/admin/classes', requireAuth, requireRole('admin'), (req, res) => 
   const { name, grade_level, academic_year, homeroom_teacher_id } = req.body || {};
   if (!isNonEmptyString(name) || !isNonEmptyString(grade_level)) {
     return res.status(400).json({ error: 'Nama kelas dan tingkat kelas wajib diisi.' });
+  }
+  if (exceedsMaxLength(name, 80) || exceedsMaxLength(grade_level, 20) || exceedsMaxLength(academic_year, 30)) {
+    return res.status(400).json({ error: 'Panjang data kelas melebihi batas yang diizinkan.' });
   }
   if (db.prepare('SELECT id FROM classes WHERE name = ?').get(name.trim())) {
     return res.status(409).json({ error: 'Nama kelas sudah ada.' });
@@ -913,6 +1125,9 @@ app.delete('/api/admin/classes/:id', requireAuth, requireRole('admin'), (req, re
   const existing = db.prepare('SELECT name FROM classes WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Kelas tidak ditemukan.' });
 
+  const classSubjects = db.prepare('SELECT id FROM subjects WHERE class_id = ?').all(id);
+  for (const sub of classSubjects) unlinkSubjectUploads(sub.id);
+
   db.prepare('DELETE FROM classes WHERE id = ?').run(id);
   logActivity({
     userId: req.user.id,
@@ -929,6 +1144,14 @@ app.post('/api/admin/subjects', requireAuth, requireRole('admin'), (req, res) =>
   const parsedClass = parseOptionalPositiveInt(class_id);
   if (!isNonEmptyString(code) || !isNonEmptyString(name) || !parsedClass.value) {
     return res.status(400).json({ error: 'Kode, nama mata pelajaran, dan kelas wajib diisi.' });
+  }
+  if (
+    exceedsMaxLength(code, 32) ||
+    exceedsMaxLength(name, MAX_SHORT_TEXT) ||
+    exceedsMaxLength(schedule, MAX_SHORT_TEXT) ||
+    exceedsMaxLength(description, MAX_LONG_TEXT)
+  ) {
+    return res.status(400).json({ error: 'Panjang teks mata pelajaran melebihi batas yang diizinkan.' });
   }
   const cls = db.prepare('SELECT id FROM classes WHERE id = ?').get(parsedClass.value);
   if (!cls) return res.status(400).json({ error: 'Kelas yang dipilih tidak ditemukan.' });
@@ -1037,8 +1260,7 @@ app.delete('/api/admin/subjects/:id', requireAuth, requireRole('admin'), (req, r
   const existing = db.prepare('SELECT name FROM subjects WHERE id = ?').get(id);
   if (!existing) return res.status(404).json({ error: 'Mata pelajaran tidak ditemukan.' });
 
-  const matFiles = db.prepare('SELECT file_path FROM materials WHERE subject_id = ?').all(id);
-  for (const mf of matFiles) unlinkUploadSafe(mf.file_path);
+  unlinkSubjectUploads(id);
 
   db.prepare('DELETE FROM subjects WHERE id = ?').run(id);
   logActivity({
@@ -1101,6 +1323,10 @@ app.post('/api/materials', requireAuth, requireRole('guru', 'admin'), uploadMate
   if (parsedSubjectId === null || !Number.isInteger(parsedSubjectId) || !isNonEmptyString(title) || !['dokumen', 'presentasi', 'video'].includes(category)) {
     if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
     return res.status(400).json({ error: 'Mata pelajaran, judul materi, dan kategori wajib diisi.' });
+  }
+  if (exceedsMaxLength(title, MAX_SHORT_TEXT) || exceedsMaxLength(description, MAX_LONG_TEXT) || exceedsMaxLength(external_url, MAX_MEDIUM_TEXT)) {
+    if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
+    return res.status(400).json({ error: 'Panjang judul, deskripsi, atau tautan materi melebihi batas.' });
   }
   if (!db.prepare('SELECT id FROM subjects WHERE id = ?').get(parsedSubjectId)) {
     if (req.file) unlinkUploadSafe(`/uploads/materials/${req.file.filename}`);
@@ -1249,6 +1475,10 @@ app.post('/api/assignments', requireAuth, requireRole('guru', 'admin'), uploadAs
     if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
     return res.status(400).json({ error: 'Mata pelajaran, judul tugas, instruksi, dan tenggat waktu wajib diisi.' });
   }
+  if (exceedsMaxLength(title, MAX_SHORT_TEXT) || exceedsMaxLength(instructions, MAX_LONG_TEXT)) {
+    if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
+    return res.status(400).json({ error: 'Panjang judul atau instruksi tugas melebihi batas.' });
+  }
   if (!isValidDateString(due_date)) {
     if (req.file) unlinkUploadSafe(`/uploads/assignments/${req.file.filename}`);
     return res.status(400).json({ error: 'Format tanggal tenggat tidak valid.' });
@@ -1296,6 +1526,66 @@ app.post('/api/assignments', requireAuth, requireRole('guru', 'admin'), uploadAs
   });
 
   res.status(201).json(db.prepare('SELECT * FROM assignments WHERE id = ?').get(Number(info.lastInsertRowid)));
+});
+
+// Extend assignment deadline (assignments ONLY; quizzes and attendance are excluded)
+app.put('/api/assignments/:id/extend', requireAuth, requireRole('guru', 'admin'), (req, res) => {
+  const id = parseStrictNumber(req.params.id);
+  if (id === null || !Number.isInteger(id)) {
+    return res.status(400).json({ error: 'ID tugas tidak valid.' });
+  }
+  const existing = db.prepare('SELECT * FROM assignments WHERE id = ?').get(id);
+  if (!existing) return res.status(404).json({ error: 'Tugas tidak ditemukan.' });
+  if (!canManageSubject(req.user, existing.subject_id)) {
+    return res.status(403).json({ error: 'Anda tidak memiliki izin memperpanjang tenggat tugas ini.' });
+  }
+
+  const { due_date, extension_note } = req.body || {};
+  if (!isValidDateString(due_date)) {
+    return res.status(400).json({ error: 'Format tanggal tenggat baru tidak valid.' });
+  }
+  if (extension_note !== undefined && extension_note !== null && typeof extension_note !== 'string') {
+    return res.status(400).json({ error: 'Alasan perpanjangan harus berupa teks.' });
+  }
+  if (exceedsMaxLength(extension_note, MAX_MEDIUM_TEXT)) {
+    return res.status(400).json({ error: `Alasan perpanjangan maksimal ${MAX_MEDIUM_TEXT} karakter.` });
+  }
+
+  const nextDueMs = new Date(due_date).getTime();
+  const prevDueMs = new Date(existing.due_date).getTime();
+  if (nextDueMs <= Date.now()) {
+    return res.status(400).json({ error: 'Tenggat waktu perpanjangan harus lebih baru dari waktu sekarang.' });
+  }
+  if (!Number.isNaN(prevDueMs) && nextDueMs <= prevDueMs) {
+    return res.status(400).json({ error: 'Tenggat waktu baru harus lebih panjang daripada tenggat sebelumnya.' });
+  }
+
+  const originalDueDate = existing.extended_from || existing.due_date;
+  const cleanNote = typeof extension_note === 'string' ? extension_note.trim() : '';
+
+  db.prepare(
+    'UPDATE assignments SET due_date = ?, extended_from = ?, extension_note = ? WHERE id = ?'
+  ).run(due_date, originalDueDate, cleanNote, id);
+
+  // Recalculate late flags for submissions now falling within the extended deadline.
+  const subs = db.prepare('SELECT id, submitted_at FROM submissions WHERE assignment_id = ?').all(id);
+  const updateLateStmt = db.prepare('UPDATE submissions SET is_late = ? WHERE id = ?');
+  for (const sub of subs) {
+    const subMs = new Date(String(sub.submitted_at).replace(' ', 'T')).getTime();
+    const isLateNow = !Number.isNaN(subMs) && subMs > nextDueMs ? 1 : 0;
+    updateLateStmt.run(isLateNow, sub.id);
+  }
+
+  logActivity({
+    userId: req.user.id,
+    userName: req.user.name,
+    userRole: req.user.role,
+    action: 'perpanjang_tugas',
+    detail: `Memperpanjang tenggat tugas "${existing.title}" hingga ${due_date.replace('T', ' ')}${cleanNote ? ` (${cleanNote})` : ''}`,
+    subjectId: existing.subject_id,
+  });
+
+  res.json(db.prepare('SELECT * FROM assignments WHERE id = ?').get(id));
 });
 
 app.delete('/api/assignments/:id', requireAuth, requireRole('guru', 'admin'), (req, res) => {
@@ -1369,6 +1659,10 @@ app.post('/api/assignments/:id/submit', requireAuth, requireRole('siswa'), uploa
   }
 
   const answerText = typeof req.body?.answer_text === 'string' ? req.body.answer_text.trim() : '';
+  if (exceedsMaxLength(answerText, MAX_LONG_TEXT)) {
+    if (req.file) unlinkUploadSafe(`/uploads/submissions/${req.file.filename}`);
+    return res.status(400).json({ error: `Jawaban tertulis maksimal ${MAX_LONG_TEXT} karakter.` });
+  }
   const existing = db
     .prepare('SELECT * FROM submissions WHERE assignment_id = ? AND student_id = ?')
     .get(assignmentId, req.user.id);
@@ -1436,6 +1730,9 @@ app.put('/api/submissions/:id/grade', requireAuth, requireRole('guru', 'admin'),
     return res.status(400).json({ error: `Nilai harus berupa angka antara 0 dan ${sub.max_score}.` });
   }
   const feedback = typeof req.body?.feedback === 'string' ? req.body.feedback.trim() : '';
+  if (exceedsMaxLength(feedback, MAX_MEDIUM_TEXT)) {
+    return res.status(400).json({ error: `Catatan umpan balik maksimal ${MAX_MEDIUM_TEXT} karakter.` });
+  }
 
   db.prepare(
     `UPDATE submissions SET score = ?, feedback = ?, graded_by = ?, graded_at = datetime('now', 'localtime') WHERE id = ?`
@@ -1570,6 +1867,9 @@ app.post('/api/quizzes', requireAuth, requireRole('guru', 'admin'), (req, res) =
   if (parsedSubjectId === null || !Number.isInteger(parsedSubjectId) || !isNonEmptyString(title) || !due_date || !Array.isArray(questions) || questions.length === 0) {
     return res.status(400).json({ error: 'Lengkapi data kuis dan tambahkan minimal satu soal.' });
   }
+  if (exceedsMaxLength(title, MAX_SHORT_TEXT) || exceedsMaxLength(description, MAX_LONG_TEXT)) {
+    return res.status(400).json({ error: 'Panjang judul atau petunjuk kuis melebihi batas.' });
+  }
   if (!isValidDateString(due_date)) {
     return res.status(400).json({ error: 'Format tanggal batas waktu kuis tidak valid.' });
   }
@@ -1670,6 +1970,13 @@ app.post('/api/quizzes', requireAuth, requireRole('guru', 'admin'), (req, res) =
   });
 
   res.status(201).json({ id: quizId });
+});
+
+// Explicitly forbid extending quiz/exam deadlines
+app.put('/api/quizzes/:id/extend', requireAuth, (_req, res) => {
+  return res.status(403).json({
+    error: 'Perpanjangan waktu tidak tersedia untuk kuis, ujian, maupun absensi.',
+  });
 });
 
 app.delete('/api/quizzes/:id', requireAuth, requireRole('guru', 'admin'), (req, res) => {
@@ -2069,6 +2376,9 @@ app.post('/api/forum', requireAuth, (req, res) => {
   if (!isNonEmptyString(title) || !isNonEmptyString(content)) {
     return res.status(400).json({ error: 'Judul dan isi kiriman wajib diisi.' });
   }
+  if (exceedsMaxLength(title, MAX_SHORT_TEXT) || exceedsMaxLength(content, MAX_LONG_TEXT)) {
+    return res.status(400).json({ error: 'Panjang judul atau isi kiriman forum melebihi batas.' });
+  }
   const resolvedType =
     post_type === 'pengumuman' && (req.user.role === 'guru' || req.user.role === 'admin')
       ? 'pengumuman'
@@ -2076,7 +2386,7 @@ app.post('/api/forum', requireAuth, (req, res) => {
   const pinned = is_pinned && (req.user.role === 'guru' || req.user.role === 'admin') ? 1 : 0;
 
   let classId = null;
-  let subjectIdVal = null;
+  let targetSubjectId = null;
   const parsedSub = parseOptionalPositiveInt(subject_id);
   if (parsedSub.invalid) return res.status(400).json({ error: 'ID mata pelajaran tidak valid.' });
   if (parsedSub.value) {
@@ -2085,7 +2395,7 @@ app.post('/api/forum', requireAuth, (req, res) => {
     if (!canAccessSubject(req.user, sub.id)) {
       return res.status(403).json({ error: 'Anda tidak memiliki izin mengirim di forum mata pelajaran ini.' });
     }
-    subjectIdVal = sub.id;
+    targetSubjectId = sub.id;
     classId = sub.class_id;
   }
 
@@ -2094,7 +2404,7 @@ app.post('/api/forum', requireAuth, (req, res) => {
       `INSERT INTO forum_posts (subject_id, class_id, author_id, post_type, is_pinned, title, content)
        VALUES (?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(subjectIdVal, classId, req.user.id, resolvedType, pinned, title.trim(), content.trim());
+    .run(targetSubjectId, classId, req.user.id, resolvedType, pinned, title.trim(), content.trim());
 
   logActivity({
     userId: req.user.id,
@@ -2102,7 +2412,7 @@ app.post('/api/forum', requireAuth, (req, res) => {
     userRole: req.user.role,
     action: 'buat_post',
     detail: `Membuat ${resolvedType}: "${title.trim()}"`,
-    subjectId: subjectIdVal,
+    subjectId: targetSubjectId,
   });
 
   res.status(201).json(db.prepare('SELECT * FROM forum_posts WHERE id = ?').get(Number(info.lastInsertRowid)));
@@ -2119,6 +2429,9 @@ app.post('/api/forum/:id/replies', requireAuth, (req, res) => {
 
   const content = typeof req.body?.content === 'string' ? req.body.content.trim() : '';
   if (!content) return res.status(400).json({ error: 'Isi balasan tidak boleh kosong.' });
+  if (exceedsMaxLength(content, MAX_LONG_TEXT)) {
+    return res.status(400).json({ error: `Isi balasan maksimal ${MAX_LONG_TEXT} karakter.` });
+  }
 
   const info = db
     .prepare('INSERT INTO forum_replies (post_id, author_id, content) VALUES (?, ?, ?)')
@@ -2265,6 +2578,23 @@ if (!process.env.JWT_SECRET) {
   console.warn('Peringatan: JWT_SECRET belum diatur di environment, menggunakan nilai cadangan lokal.');
 }
 
-app.listen(PORT, () => {
+const server = app.listen(PORT, () => {
   console.log(`Server E-Learning SMA Nusa Merah Putih berjalan di http://localhost:${PORT}`);
 });
+
+function handleGracefulShutdown(signal) {
+  console.log(`Menerima sinyal ${signal}, menutup server dan basis data...`);
+  const forceExitTimer = setTimeout(() => {
+    closeDatabase();
+    process.exit(0);
+  }, 3000);
+  forceExitTimer.unref();
+
+  server.close(() => {
+    closeDatabase();
+    process.exit(0);
+  });
+}
+
+process.on('SIGINT', () => handleGracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => handleGracefulShutdown('SIGTERM'));

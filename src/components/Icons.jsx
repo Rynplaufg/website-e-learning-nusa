@@ -131,3 +131,12 @@ export const IconLogout = () => (
     <path d="M20 12H9" />
   </BaseIcon>
 );
+
+export const IconKey = () => (
+  <BaseIcon>
+    <circle cx="8" cy="12" r="4" />
+    <path d="M12 12h9" />
+    <path d="M18 12v3" />
+    <path d="M21 12v2" />
+  </BaseIcon>
+);

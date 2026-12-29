@@ -1,12 +1,13 @@
 import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../api.js';
-import { Avatar, Modal, StatePanel, roleLabel } from '../components/UiPrimitives.jsx';
+import { Avatar, Modal, StatePanel, formatDateTime, roleLabel } from '../components/UiPrimitives.jsx';
 
 export default function AdminView({ user }) {
   const [tab, setTab] = useState('users');
   const [users, setUsers] = useState([]);
   const [classes, setClasses] = useState([]);
   const [subjects, setSubjects] = useState([]);
+  const [passwordResets, setPasswordResets] = useState([]);
   const [roleFilter, setRoleFilter] = useState('');
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
@@ -49,14 +50,16 @@ export default function AdminView({ user }) {
     setLoading(true);
     setError('');
     try {
-      const [uList, cList, sList] = await Promise.all([
+      const [uList, cList, sList, resetList] = await Promise.all([
         apiRequest('/api/admin/users'),
         apiRequest('/api/classes'),
         apiRequest('/api/subjects'),
+        apiRequest('/api/admin/password-resets').catch(() => []),
       ]);
       setUsers(uList);
       setClasses(cList);
       setSubjects(sList);
+      setPasswordResets(resetList);
     } catch (err) {
       setError(err.message);
     } finally {
@@ -303,6 +306,50 @@ export default function AdminView({ user }) {
 
       {!loading && !error && tab === 'users' && (
         <div className="stack-md">
+          {passwordResets.length > 0 && (
+            <section className="panel stack-sm" aria-labelledby="reset-requests-heading">
+              <div className="panel-header" style={{ marginBottom: 0 }}>
+                <div>
+                  <h2 id="reset-requests-heading">Permintaan Reset Kata Sandi Aktif</h2>
+                  <p className="muted" style={{ fontSize: '0.86rem' }}>
+                    Pastikan identitas pengguna terlebih dahulu sebelum menyerahkan kode pemulihan 6 digit berikut.
+                  </p>
+                </div>
+              </div>
+              <div className="table-wrap">
+                <table className="data-table">
+                  <thead>
+                    <tr>
+                      <th>Pengguna</th>
+                      <th>Peran</th>
+                      <th>Kode Pemulihan</th>
+                      <th>Berlaku Hingga</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {passwordResets.map((reqItem) => (
+                      <tr key={reqItem.id}>
+                        <td>
+                          <strong>{reqItem.user_name}</strong>
+                          <div className="muted" style={{ fontSize: '0.82rem' }}>
+                            {reqItem.email}
+                          </div>
+                        </td>
+                        <td>
+                          <span className="tag">{roleLabel(reqItem.user_role)}</span>
+                        </td>
+                        <td>
+                          <span className="tag tag-accent mono">{reqItem.reset_code}</span>
+                        </td>
+                        <td className="mono muted">{formatDateTime(reqItem.expires_at)}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
           <div className="filter-bar">
             <div className="field" style={{ maxWidth: 260 }}>
               <label htmlFor="admin-role-filter">Filter Peran</label>

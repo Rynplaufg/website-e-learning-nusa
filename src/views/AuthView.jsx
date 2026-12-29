@@ -2,17 +2,13 @@ import React, { useEffect, useState } from 'react';
 import { apiRequest } from '../api.js';
 import { IconMoon, IconSun } from '../components/Icons.jsx';
 
-const STARTER_ACCOUNTS = [
-  { label: 'Admin Tata Usaha', email: 'admin@smanusamp.sch.id', pass: 'admin123' },
-  { label: 'Guru Matematika', email: 'guru.mtk@smanusamp.sch.id', pass: 'guru123' },
-  { label: 'Siswa Kelas X-1', email: 'siswa1@smanusamp.sch.id', pass: 'siswa123' },
-];
-
 export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
   const [mode, setMode] = useState('login');
+  const [forgotStep, setForgotStep] = useState('request');
   const [classes, setClasses] = useState([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -22,6 +18,10 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
   const [regPassword, setRegPassword] = useState('');
   const [regIdentity, setRegIdentity] = useState('');
   const [regClassId, setRegClassId] = useState('');
+
+  const [resetEmail, setResetEmail] = useState('');
+  const [resetCode, setResetCode] = useState('');
+  const [resetNewPassword, setResetNewPassword] = useState('');
 
   useEffect(() => {
     apiRequest('/api/public/classes')
@@ -35,6 +35,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
   async function handleLogin(e) {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
     try {
       const data = await apiRequest('/api/auth/login', {
@@ -52,6 +53,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
   async function handleRegister(e) {
     e.preventDefault();
     setError('');
+    setNotice('');
     setLoading(true);
     try {
       const data = await apiRequest('/api/auth/register', {
@@ -73,11 +75,51 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
     }
   }
 
-  function fillStarter(account) {
-    setMode('login');
-    setEmail(account.email);
-    setPassword(account.pass);
+  async function handleForgotRequest(e) {
+    e.preventDefault();
     setError('');
+    setNotice('');
+    setLoading(true);
+    try {
+      const data = await apiRequest('/api/auth/forgot-password', {
+        method: 'POST',
+        body: { email: resetEmail },
+      });
+      setNotice(data.message);
+      setForgotStep('reset');
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  async function handleResetPassword(e) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    setLoading(true);
+    try {
+      const data = await apiRequest('/api/auth/reset-password', {
+        method: 'POST',
+        body: {
+          email: resetEmail,
+          code: resetCode,
+          new_password: resetNewPassword,
+        },
+      });
+      setEmail(resetEmail);
+      setPassword('');
+      setResetCode('');
+      setResetNewPassword('');
+      setMode('login');
+      setForgotStep('request');
+      setNotice(data.message);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setLoading(false);
+    }
   }
 
   return (
@@ -104,21 +146,21 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
 
           <ul className="auth-role-list">
             <li>
-              <div className="auth-role-title">Untuk Siswa</div>
+              <div className="auth-role-title">Materi & Ruang Kelas</div>
               <p className="muted">
-                Akses mata pelajaran kelas, baca materi dokumen, presentasi, dan video, kumpulkan tugas sebelum tenggat, kerjakan kuis online, serta pantau rekap nilai.
+                Akses mata pelajaran kelas beserta modul dokumen, salindia presentasi, dan tautan video pembelajaran secara terstruktur.
               </p>
             </li>
             <li>
-              <div className="auth-role-title">Untuk Guru</div>
+              <div className="auth-role-title">Tugas & Evaluasi Daring</div>
               <p className="muted">
-                Unggah bahan ajar, terbitkan tugas dan kuis pilihan ganda atau esai, periksa hasil kerja siswa, buka forum kelas, dan pantau partisipasi belajar.
+                Kumpulkan tugas tepat waktu dengan lampiran berkas, ikuti kuis dan ujian online berwaktu, serta pantau tenggat yang aktif.
               </p>
             </li>
             <li>
-              <div className="auth-role-title">Untuk Admin Sekolah</div>
+              <div className="auth-role-title">Rekap Nilai & Forum Diskusi</div>
               <p className="muted">
-                Kelola akun pengguna lintas peran, atur rombongan belajar dan wali kelas, tetapkan pengampu mata pelajaran, serta tinjau catatan aktivitas portal.
+                Tinjau perkembangan nilai tugas maupun evaluasi serta ikuti pengumuman resmi dan diskusi kelas dalam satu tempat.
               </p>
             </li>
           </ul>
@@ -131,32 +173,35 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
 
       <main className="auth-form-col" id="main-content">
         <div className="auth-card">
-          <div className="auth-tabs" role="tablist" aria-label="Pilihan autentikasi">
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'login'}
-              className="auth-tab"
-              onClick={() => {
-                setMode('login');
-                setError('');
-              }}
-            >
-              Masuk Akun
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'register'}
-              className="auth-tab"
-              onClick={() => {
-                setMode('register');
-                setError('');
-              }}
-            >
-              Daftar Baru
-            </button>
-          </div>
+          {mode !== 'forgot' && (
+            <div className="auth-tabs" role="tablist" aria-label="Pilihan autentikasi">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'login'}
+                className="auth-tab"
+                onClick={() => {
+                  setMode('login');
+                  setError('');
+                }}
+              >
+                Masuk Akun
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={mode === 'register'}
+                className="auth-tab"
+                onClick={() => {
+                  setMode('register');
+                  setError('');
+                  setNotice('');
+                }}
+              >
+                Daftar Baru
+              </button>
+            </div>
+          )}
 
           {error && (
             <div className="alert alert-error" role="alert" style={{ marginBottom: 16 }}>
@@ -164,7 +209,13 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
             </div>
           )}
 
-          {mode === 'login' ? (
+          {notice && (
+            <div className="alert alert-success" role="status" style={{ marginBottom: 16 }}>
+              <span>{notice}</span>
+            </div>
+          )}
+
+          {mode === 'login' && (
             <form className="form-stack" onSubmit={handleLogin}>
               <div className="field">
                 <label htmlFor="login-email">Alamat Email</label>
@@ -197,8 +248,24 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
               <button type="submit" className="btn btn-accent" disabled={loading}>
                 {loading ? 'Memeriksa akun...' : 'Masuk ke Portal'}
               </button>
+
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setMode('forgot');
+                  setForgotStep('request');
+                  setResetEmail(email);
+                  setError('');
+                  setNotice('');
+                }}
+              >
+                Lupa kata sandi?
+              </button>
             </form>
-          ) : (
+          )}
+
+          {mode === 'register' && (
             <form className="form-stack" onSubmit={handleRegister}>
               <div className="field">
                 <label htmlFor="reg-name">Nama Lengkap</label>
@@ -209,6 +276,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
                   value={regName}
                   onChange={(e) => setRegName(e.target.value)}
                   placeholder="Nama lengkap sesuai data sekolah"
+                  maxLength={160}
                   required
                 />
               </div>
@@ -229,7 +297,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
                   ))}
                 </select>
                 <span className="field-hint">
-                  Pendaftaran publik khusus untuk akun siswa. Akun guru dan admin dibuat oleh Admin Sekolah.
+                  Pendaftaran mandiri hanya untuk akun siswa. Akun staf dan pendidik diterbitkan oleh Tata Usaha sekolah.
                 </span>
               </div>
 
@@ -242,6 +310,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
                   value={regIdentity}
                   onChange={(e) => setRegIdentity(e.target.value)}
                   placeholder="Nomor induk siswa"
+                  maxLength={64}
                 />
               </div>
 
@@ -255,6 +324,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
                   onChange={(e) => setRegEmail(e.target.value)}
                   placeholder="nama@smanusamp.sch.id"
                   autoComplete="email"
+                  maxLength={160}
                   required
                 />
               </div>
@@ -270,6 +340,7 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
                   placeholder="Minimal 6 karakter"
                   autoComplete="new-password"
                   minLength={6}
+                  maxLength={128}
                   required
                 />
               </div>
@@ -280,26 +351,115 @@ export default function AuthView({ theme, onToggleTheme, onAuthSuccess }) {
             </form>
           )}
 
-          <div className="demo-box">
-            <p style={{ fontSize: '0.84rem', fontWeight: 700 }}>
-              Akses cepat akun bawaan lokal
-            </p>
-            <p className="field-hint" style={{ marginTop: 2 }}>
-              Klik salah satu tombol untuk mengisi formulir masuk secara otomatis.
-            </p>
-            <div className="demo-btn-row">
-              {STARTER_ACCOUNTS.map((acc) => (
-                <button
-                  key={acc.email}
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => fillStarter(acc)}
-                >
-                  {acc.label}
-                </button>
-              ))}
+          {mode === 'forgot' && (
+            <div className="stack-md">
+              <div>
+                <h2 style={{ fontSize: '1.3rem' }}>Pemulihan Kata Sandi</h2>
+                <p className="muted" style={{ fontSize: '0.88rem', marginTop: 4 }}>
+                  {forgotStep === 'request'
+                    ? 'Ajukan permintaan kode pemulihan dengan email terdaftar, lalu konfirmasikan ke Admin Tata Usaha.'
+                    : 'Masukkan kode pemulihan 6 digit yang diberikan Admin Tata Usaha beserta kata sandi baru Anda.'}
+                </p>
+              </div>
+
+              {forgotStep === 'request' ? (
+                <form className="form-stack" onSubmit={handleForgotRequest}>
+                  <div className="field">
+                    <label htmlFor="forgot-email">Alamat Email Terdaftar</label>
+                    <input
+                      id="forgot-email"
+                      type="email"
+                      className="input"
+                      value={resetEmail}
+                      onChange={(e) => setResetEmail(e.target.value)}
+                      placeholder="nama@smanusamp.sch.id"
+                      autoComplete="email"
+                      required
+                    />
+                  </div>
+
+                  <button type="submit" className="btn btn-accent" disabled={loading}>
+                    {loading ? 'Mengirim permintaan...' : 'Minta Kode Pemulihan'}
+                  </button>
+
+                  <button
+                    type="button"
+                    className="btn btn-secondary btn-sm"
+                    onClick={() => {
+                      setForgotStep('reset');
+                      setError('');
+                    }}
+                  >
+                    Sudah punya kode 6 digit? Atur ulang sandi
+                  </button>
+                </form>
+              ) : (
+                <form className="form-stack" onSubmit={handleResetPassword}>
+                  <div className="field">
+                    <label htmlFor="reset-email">Alamat Email</label>
+                    <input
+                      id="reset-email"
+                      type="email"
+                      className="input"
+                      value={resetEmail}
+                      onChange={(e) => setResetEmail(e.target.value)}
+                      placeholder="nama@smanusamp.sch.id"
+                      required
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="reset-code">Kode Pemulihan (6 Digit)</label>
+                    <input
+                      id="reset-code"
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]{6}"
+                      maxLength={6}
+                      className="input mono"
+                      value={resetCode}
+                      onChange={(e) => setResetCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                      placeholder="123456"
+                      required
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="reset-new-password">Kata Sandi Baru</label>
+                    <input
+                      id="reset-new-password"
+                      type="password"
+                      className="input"
+                      value={resetNewPassword}
+                      onChange={(e) => setResetNewPassword(e.target.value)}
+                      placeholder="Minimal 6 karakter"
+                      autoComplete="new-password"
+                      minLength={6}
+                      maxLength={128}
+                      required
+                    />
+                  </div>
+
+                  <button type="submit" className="btn btn-accent" disabled={loading}>
+                    {loading ? 'Menyimpan kata sandi...' : 'Simpan Kata Sandi Baru'}
+                  </button>
+                </form>
+              )}
+
+              <button
+                type="button"
+                className="btn btn-ghost btn-sm"
+                onClick={() => {
+                  setMode('login');
+                  setForgotStep('request');
+                  setError('');
+                  setNotice('');
+                }}
+              >
+                Kembali ke Halaman Masuk
+              </button>
             </div>
-          </div>
+          )}
         </div>
       </main>
     </div>

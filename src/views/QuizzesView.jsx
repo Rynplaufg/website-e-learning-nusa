@@ -454,6 +454,9 @@ export default function QuizzesView({ user, fixedSubjectId = null }) {
           <div>
             <div className="editorial-kicker">Evaluasi Pembelajaran Daring</div>
             <h1>Kuis & Ujian Online</h1>
+            <p className="muted" style={{ fontSize: '0.86rem', marginTop: 4 }}>
+              Tenggat waktu kuis dan ujian bersifat tetap dan tidak dapat diperpanjang.
+            </p>
           </div>
           {canManage && (
             <button type="button" className="btn btn-accent" onClick={() => setBuilderOpen(true)}>
@@ -606,7 +609,7 @@ export default function QuizzesView({ user, fixedSubjectId = null }) {
         open={builderOpen}
         large
         title="Buat Kuis atau Ujian Online"
-        subtitle="Soal pilihan ganda dinilai otomatis begitu siswa mengumpulkan jawaban."
+        subtitle="Soal pilihan ganda dinilai otomatis. Batas waktu kuis bersifat tetap dan tidak dapat diperpanjang."
         onClose={() => setBuilderOpen(false)}
       >
         <form className="form-stack" onSubmit={handleCreateQuiz}>

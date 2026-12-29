@@ -578,19 +578,6 @@ p {
   border: 1px solid var(--border-hairline);
 }
 
-.demo-box {
-  margin-top: 22px;
-  padding-top: 18px;
-  border-top: 1px solid var(--border-hairline);
-}
-
-.demo-btn-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin-top: 10px;
-}
-
 /* App Shell */
 .app-shell {
   display: grid;
